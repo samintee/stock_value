@@ -4,16 +4,22 @@
 
 1. [What This Tool Does](#1-what-this-tool-does)
 2. [Installation and Usage](#2-installation-and-usage)
-3. [How Data Is Fetched](#3-how-data-is-fetched)
-4. [Reading the Output](#4-reading-the-output)
-5. [Method 1 — Discounted Cash Flow (DCF)](#5-method-1--discounted-cash-flow-dcf)
-6. [Method 2 — Comparable Company Analysis (Comps)](#6-method-2--comparable-company-analysis-comps)
-7. [Method 3 — Asset-Based Valuation](#7-method-3--asset-based-valuation)
-8. [Method 4 — Dividend Discount Model (DDM)](#8-method-4--dividend-discount-model-ddm)
-9. [The Summary and Verdict](#9-the-summary-and-verdict)
-10. [Warnings and Missing Data](#10-warnings-and-missing-data)
-11. [Limitations and How to Interpret Results](#11-limitations-and-how-to-interpret-results)
-12. [Hardcoded Assumptions Reference](#12-hardcoded-assumptions-reference)
+3. [CLI Reference](#3-cli-reference)
+4. [How Data Is Fetched](#4-how-data-is-fetched)
+5. [Reading the Output](#5-reading-the-output)
+6. [Method 1 — Discounted Cash Flow (DCF)](#6-method-1--discounted-cash-flow-dcf)
+7. [Method 2 — Comparable Company Analysis (Comps)](#7-method-2--comparable-company-analysis-comps)
+8. [Method 3 — Asset-Based Valuation](#8-method-3--asset-based-valuation)
+9. [Method 4 — Dividend Discount Model (DDM)](#9-method-4--dividend-discount-model-ddm)
+10. [Method 5 — Analyst Consensus](#10-method-5--analyst-consensus)
+11. [DCF Sensitivity Table](#11-dcf-sensitivity-table)
+12. [Quality Metrics](#12-quality-metrics)
+13. [The Summary and Verdict](#13-the-summary-and-verdict)
+14. [Batch Mode and Export](#14-batch-mode-and-export)
+15. [Data Caching](#15-data-caching)
+16. [Warnings and Missing Data](#16-warnings-and-missing-data)
+17. [Limitations and How to Interpret Results](#17-limitations-and-how-to-interpret-results)
+18. [Hardcoded Assumptions Reference](#18-hardcoded-assumptions-reference)
 
 ---
 
@@ -23,7 +29,7 @@ This script attempts to answer a single question: **what is a share of this comp
 
 That concept is called **intrinsic value** — the theoretical fair price based on the company's fundamentals, not on supply and demand or investor sentiment. The gap between a stock's market price and its intrinsic value is what Benjamin Graham (Warren Buffett's mentor) called the **margin of safety**.
 
-Because no single valuation method is definitive, the script calculates intrinsic value four different ways, each based on a different theory of what gives a company worth:
+Because no single valuation method is definitive, the script calculates intrinsic value five different ways, each based on a different theory of what gives a company worth:
 
 | Method | Core idea |
 |---|---|
@@ -31,8 +37,9 @@ Because no single valuation method is definitive, the script calculates intrinsi
 | Comps | The company should trade at the same multiples as its sector peers |
 | Asset-Based | The company is worth what you could recover if you liquidated it today |
 | DDM | The company is worth the sum of all its future dividend payments, discounted back to today |
+| Analyst Consensus | The average price target of professional analysts covering the stock |
 
-Each method has blind spots. The goal is to triangulate — if all four methods agree, you can be more confident; if they diverge wildly, treat the result with extra scepticism.
+Each method has blind spots. The goal is to triangulate — if all methods agree, you can be more confident; if they diverge wildly, treat the result with extra scepticism.
 
 ---
 
@@ -56,29 +63,86 @@ pip install -r requirements.txt
 
 ### Run the script
 
+Interactive mode (prompted for a ticker):
 ```bash
 python3 valuation.py
 ```
 
-You will be prompted for a company name or ticker symbol:
-
-```
-Enter company name or ticker: Apple Inc
-```
-
-or
-
-```
-Enter company name or ticker: AAPL
+Single ticker:
+```bash
+python3 valuation.py AAPL
 ```
 
-Both work. If you enter a name, the script searches Yahoo Finance and picks the most likely US-listed equity match. If you enter a ticker directly, it validates it first and uses it as-is.
+Batch mode (multiple tickers):
+```bash
+python3 valuation.py AAPL MSFT GOOGL
+```
+
+Both ticker symbols and company names work. If you enter a name, the script searches Yahoo Finance and picks the most likely US-listed equity match.
 
 ---
 
-## 3. How Data Is Fetched
+## 3. CLI Reference
 
-All data comes from **Yahoo Finance via the `yfinance` library**. No API key or account is required.
+```
+usage: valuation [-h] [--growth RATE] [--wacc RATE] [--years N]
+                 [--weights W] [--json] [--csv]
+                 [--no-cache] [--no-sensitivity] [--no-quality]
+                 [--summary-only]
+                 [TICKER ...]
+```
+
+### Positional arguments
+
+| Argument | Description |
+|---|---|
+| `TICKER ...` | One or more ticker symbols or company names. If omitted, the script prompts interactively. |
+
+### Optional arguments
+
+| Flag | Description |
+|---|---|
+| `--growth RATE` | Override the FCF growth rate used in DCF, e.g. `--growth 0.12` sets 12%. Bypasses the historical CAGR calculation. Shown as `[override]` in the assumptions panel. |
+| `--wacc RATE` | Override the WACC used in DCF, e.g. `--wacc 0.09` sets 9%. Shown as `[override]` in the assumptions panel. |
+| `--years N` | Number of years to project in the DCF (default: 10). |
+| `--weights W` | Custom method weights as five comma-separated floats in order DCF,Comps,Asset-Based,DDM,Analyst. Example: `--weights 0.4,0.3,0.1,0.1,0.1`. Affects the weighted average in the summary; does not change the verdict (which uses the simple average). |
+| `--json` | Print all results as a JSON array and exit. Useful for scripting or piping to other tools. |
+| `--csv` | Print all results as CSV and exit. Includes one row per ticker with a column per method. |
+| `--no-cache` | Skip the local data cache and always re-fetch from Yahoo Finance. |
+| `--no-sensitivity` | Skip the DCF sensitivity table (useful if you want a more compact report). |
+| `--no-quality` | Skip the Quality Metrics section. |
+| `--summary-only` | In batch mode, print only the comparison table — skip the full per-ticker analysis. |
+
+### Environment variables
+
+| Variable | Description |
+|---|---|
+| `FRED_API_KEY` | If set, the 10-year Treasury rate is fetched from the FRED API (Federal Reserve) instead of Yahoo Finance. FRED is more reliable and authoritative for this data. Get a free key at [fred.stlouisfed.org](https://fred.stlouisfed.org/). |
+
+### Examples
+
+```bash
+# Override assumptions for a stress-test scenario
+python3 valuation.py AAPL --growth 0.08 --wacc 0.11 --years 15
+
+# Screen a watchlist and export to CSV
+python3 valuation.py AAPL MSFT NVDA JNJ KO --csv > watchlist.csv
+
+# Quick batch summary without per-ticker detail
+python3 valuation.py AAPL MSFT GOOGL --summary-only
+
+# JSON output for use in another script
+python3 valuation.py TSLA --json | jq '.[] | {ticker, price: .price, dcf: .methods.DCF.value}'
+
+# Force fresh data even if cache exists
+python3 valuation.py AAPL --no-cache
+```
+
+---
+
+## 4. How Data Is Fetched
+
+All data comes from **Yahoo Finance via the `yfinance` library**. No API key is required for basic use.
 
 ### What gets fetched
 
@@ -87,16 +151,21 @@ All data comes from **Yahoo Finance via the `yfinance` library**. No API key or 
 | Current stock price | `yf.Ticker.info` | All methods, verdict |
 | Shares outstanding | `yf.Ticker.info` | DCF, Comps, Asset-Based |
 | Beta | `yf.Ticker.info` | DCF (CAPM), DDM |
-| EPS, Revenue, EBITDA | `yf.Ticker.info` | Comps |
+| Trailing EPS | `yf.Ticker.info` | Comps |
+| **Forward EPS** | `yf.Ticker.info` | Comps (Forward P/E) |
+| Revenue, EBITDA | `yf.Ticker.info` | Comps |
 | Book value per share | `yf.Ticker.info` | Comps, Asset-Based |
 | Total debt, total cash | `yf.Ticker.info` | DCF, Comps |
 | Annual cash flow statement | `yf.Ticker.cashflow` | DCF |
-| Annual balance sheet | `yf.Ticker.balance_sheet` | Asset-Based |
+| **Annual income statement** | `yf.Ticker.income_stmt` | Quality Metrics (ROIC, gross margin, Piotroski) |
+| Annual balance sheet | `yf.Ticker.balance_sheet` | Asset-Based, Quality Metrics |
 | Trailing annual dividend rate | `yf.Ticker.info` | DDM |
 | Historical dividend payments | `yf.Ticker.dividends` | DDM |
-| 10-year US Treasury yield | `yf.Ticker("^TNX").info` | DCF (WACC), DDM |
+| 10-year US Treasury yield | `yf.Ticker("^TNX").info` or FRED | DCF (WACC), DDM |
+| **Analyst price targets** | `yf.Ticker.info` | Analyst Consensus method |
+| **Institutional / insider ownership** | `yf.Ticker.info` | Quality Metrics |
 
-Yahoo Finance data has known gaps and occasional errors. The script always checks for missing values and either falls back to a safe default or skips the method with a warning rather than crashing.
+Yahoo Finance data has known gaps and occasional errors. The script always checks for missing values and either falls back to a safe default or skips the method with a warning.
 
 ### Ticker resolution
 
@@ -104,42 +173,54 @@ When you type a company name, the script:
 
 1. Tries the input as a ticker symbol directly.
 2. If no price data is found, calls `yf.Search()` and picks the first result that is a US-listed equity (exchange codes NMS, NYQ, NGM, NCM, ASE, PCX).
-3. If that also fails, it returns nothing and exits with an error.
+3. If that also fails, it skips the ticker with an error.
 
-If the script resolves to the wrong company, run it again with the exact ticker symbol instead of the name.
+If the script resolves to the wrong company, use the exact ticker symbol instead.
 
 ---
 
-## 4. Reading the Output
+## 5. Reading the Output
 
-The report has five sections:
+The report has these sections, in order:
 
 ### Header panel
-Shows the company name, ticker, current market price, sector, and the live risk-free rate fetched from the Treasury yield.
+Company name, ticker, current market price, sector, and the live risk-free rate.
 
 ### Valuation Results table
 One row per method. Each row shows:
-- **Fair Value Est.** — the implied price per share from that method
-- **vs. Market** — how far above or below the current price the estimate sits (green = undervalued by that method, red = overvalued, yellow = within 5%)
-- **Key Assumptions** — the three most important inputs used in that calculation
+- **Fair Value** — the implied price per share from that method
+- **Confidence** — data quality signal (HIGH / MED / LOW) based on how much reliable input data was available
+- **vs. Market** — how far above or below the current price the estimate sits (green = undervalued, red = overvalued, yellow = within ±5%)
+- **Value Bar** — a proportional bar showing the estimate relative to the highest estimate across all methods
+- **Key Assumptions** — three most important inputs used in that calculation
 
-If a method produced no result, the row shows `N/A` and an explanation of why.
+If a method produced no result, the row shows `N/A` and an explanation.
+
+### DCF Sensitivity Table
+A 5×5 grid showing how the DCF fair value changes as FCF growth rate (rows) and WACC (columns) vary ±4 percentage points around the base estimate. The cell corresponding to the actual computed values is underlined. Green = above current price, red = below.
 
 ### Assumptions panels
-One collapsible panel per method, showing every input value and intermediate calculation. These allow you to check whether the numbers fed into each model look reasonable for the specific company.
+One panel per method, showing every input and intermediate calculation. Always check these — a plausible-looking result produced on suspect inputs can be misleading.
+
+### Quality Metrics panel
+Financial health indicators derived from the income statement and balance sheet:
+- ROIC vs WACC spread
+- Gross margin level and trend
+- Piotroski F-Score (9-point checklist)
+- Institutional and insider ownership percentages
 
 ### Summary panel
-Averages the valid results across methods and applies a ±15% band to create a fair value range.
+Shows the simple average, the weighted average, and the resulting ±15% fair value range.
 
 ### Verdict
-Compares the current market price against the fair value range and gives a one-line conclusion: **UNDERVALUED**, **FAIRLY VALUED**, or **OVERVALUED**.
+Compares the current market price against the fair value range: **UNDERVALUED**, **FAIRLY VALUED**, or **OVERVALUED**.
 
 ### Warnings panel
-Lists every data quality issue or modelling caveat encountered. Always read this section — a clean result produced on incomplete data can be very misleading.
+Every data quality issue or modelling caveat encountered. Always read this before drawing conclusions.
 
 ---
 
-## 5. Method 1 — Discounted Cash Flow (DCF)
+## 6. Method 1 — Discounted Cash Flow (DCF)
 
 ### The core idea
 
@@ -155,483 +236,400 @@ The DCF is generally considered the most theoretically rigorous valuation method
 FCF = Operating Cash Flow − Capital Expenditure
 ```
 
-- **Operating Cash Flow** is the cash produced by running the business day-to-day: collecting from customers, paying suppliers, employees, taxes, and interest. It excludes the effects of financing decisions (issuing stock or debt) and investing activities.
-- **Capital Expenditure (CapEx)** is money spent on physical assets — buildings, machinery, infrastructure — needed to sustain or grow the business. It is not included in operating cash flow but must be subtracted to get the "free" portion.
-
-In yfinance 1.x, the cash flow statement includes a pre-computed `Free Cash Flow` row. When that is available, it is used directly. If not, the script falls back to `Operating Cash Flow − Capital Expenditure`.
-
-The script pulls the last four complete fiscal years of FCF from Yahoo Finance's annual cash flow statement.
+In yfinance 1.x, the cash flow statement includes a pre-computed `Free Cash Flow` row which is used directly when available. If not, the script falls back to `Operating Cash Flow − Capital Expenditure`. The last four complete fiscal years are used.
 
 ### Step 2: FCF Growth Rate (CAGR)
 
-**CAGR** stands for Compound Annual Growth Rate. It is the single steady rate at which a value would have to grow each year to go from a starting point to an ending point over a given number of years. It smooths out year-to-year volatility into one representative number.
+**CAGR** stands for Compound Annual Growth Rate. It is computed across the available FCF history, capped at **+25%** on the high end and **−20%** on the low end. Override with `--growth` to use a custom rate.
 
+### Step 3–7: Projection, Discounting, Terminal Value, WACC, Net Cash
+
+Starting from the most recent FCF, the script projects forward for `--years` years (default 10) using the growth rate, discounts each year's cash flow back to today using WACC, adds a terminal value (Gordon Growth Model at 2.5% perpetual growth), and adjusts for net cash (cash minus debt).
+
+**WACC** (Weighted Average Cost of Capital) blends the cost of equity (from CAPM) with the after-tax cost of debt, weighted by capital structure. Override with `--wacc`.
+
+**Cost of Equity via CAPM:**
 ```
-CAGR = (End Value / Start Value) ^ (1 / Years) − 1
-```
-
-The script computes this across the available FCF history (up to four years). It then caps the result at **+25%** on the high end — because projecting more than 25% annual growth over a decade is almost always overoptimistic — and **−20%** on the low end. If the start or end FCF is negative (making a CAGR calculation meaningless), the script falls back to the average year-on-year growth rate across periods where the prior year was positive.
-
-If the resulting growth rate is negative, the script continues with the calculation but adds a warning, because projecting declining cash flows forever leads to a very conservative (and potentially misleading) valuation.
-
-### Step 3: Projecting FCF for 10 Years
-
-Starting from the most recent year's FCF as the base, the script compounds the growth rate forward for ten years:
-
-```
-FCF_year_n = FCF_base × (1 + growth_rate)^n
+Cost of Equity = Risk-Free Rate + Beta × Market Risk Premium (5%)
 ```
 
-Ten years is a common DCF horizon. It is long enough to capture a meaningful portion of the company's future value but short enough that the projections are not purely speculative.
+### Sensitivity Table
 
-### Step 4: Discounting — Present Value (PV)
-
-Each future year's projected FCF is discounted back to today using the **discount rate** (WACC, explained below):
-
-```
-PV of FCF_n = FCF_n / (1 + discount_rate)^n
-```
-
-This reflects the time value of money: $100 received in year 5 is worth less than $100 today, because you could invest $100 today and have more than $100 in year 5.
-
-The sum of all ten discounted FCFs is `PV of FCFs` in the assumptions panel.
-
-### Step 5: Terminal Value
-
-No company stops generating cash at year 10. The **terminal value** captures all cash flows from year 11 onward, which are assumed to grow at a slow, stable perpetual rate — here fixed at **2.5%**, roughly in line with long-run nominal GDP growth.
-
-This is computed using the **Gordon Growth Model** (explained in detail under the DDM section, where it also appears):
-
-```
-Terminal Value = FCF_year_10 × (1 + perpetual_growth) / (WACC − perpetual_growth)
-```
-
-The terminal value is then discounted back from year 10 to today:
-
-```
-PV of Terminal Value = Terminal Value / (1 + WACC)^10
-```
-
-For most companies, the terminal value contributes 50–70% of the total DCF estimate. This means the overall result is very sensitive to both WACC and the perpetual growth rate — small changes in either produce large swings in the output.
-
-### Step 6: WACC (Weighted Average Cost of Capital)
-
-**WACC** is the overall rate of return that all of the company's capital providers — shareholders and lenders — require. It is used as the discount rate because it represents the minimum return the company must earn on its assets to satisfy everyone who has a claim on the business.
-
-WACC blends two costs together, weighted by how much of the company is funded by each source:
-
-```
-WACC = (Equity Weight × Cost of Equity) + (Debt Weight × Cost of Debt after tax)
-```
-
-Where:
-- **Equity Weight** = Market Capitalisation / (Market Cap + Total Debt)
-- **Debt Weight** = Total Debt / (Market Cap + Total Debt)
-- **Cost of Debt after tax** = Cost of Debt × (1 − Corporate Tax Rate)
-
-The tax adjustment on debt exists because interest payments are tax-deductible, making debt cheaper than its headline rate in effective terms. The script uses a flat **5% pre-tax cost of debt** and a **21% corporate tax rate** (the US statutory rate) as fixed approximations, since extracting the exact interest rate from public filings would require more complex parsing.
-
-WACC is floored at **6%** to prevent unrealistically low discount rates (which would inflate valuations).
-
-#### Cost of Equity via CAPM
-
-The **Capital Asset Pricing Model (CAPM)** estimates the return shareholders require for the risk they take by investing in this specific stock:
-
-```
-Cost of Equity = Risk-Free Rate + Beta × Market Risk Premium
-```
-
-Each term:
-
-**Risk-Free Rate (rf):** The return you can earn with zero risk — in practice, the yield on 10-year US Treasury bonds, which are considered the safest investment in the world because the US government can always print dollars to repay them. The script fetches this live from Yahoo Finance (`^TNX`), which reports it as a percentage (e.g., 4.477) that is then divided by 100. If the fetch fails, it falls back to 4.5%.
-
-**Beta (β):** A measure of how much the stock's price moves relative to the overall market. A beta of 1.0 means the stock moves in lockstep with the market. A beta of 1.5 means it tends to move 50% more than the market in either direction (higher risk). A beta of 0.5 means it moves only half as much (lower risk). Beta is fetched from Yahoo Finance, which computes it against the S&P 500. If unavailable, it defaults to 1.0 (market-average risk).
-
-**Market Risk Premium:** The additional return investors demand for accepting stock market risk instead of holding risk-free bonds. This is a long-run historical average, not something that changes day to day. The script hardcodes **5%**, which is the widely-used academic consensus for US equities over the past century.
-
-So if the risk-free rate is 4.5%, beta is 1.2, and the market risk premium is 5%, the cost of equity is:
-
-```
-4.5% + 1.2 × 5% = 4.5% + 6% = 10.5%
-```
-
-### Step 7: Net Cash Adjustment
-
-After computing the total enterprise value (PV of FCFs + PV of terminal value), the script converts it to equity value by adding net cash:
-
-```
-Equity Value = PV of FCFs + PV of Terminal Value + (Cash − Total Debt)
-```
-
-This adjustment recognises that cash on the balance sheet has direct value to shareholders, while debt is a prior claim that reduces what equity holders get.
-
-### Step 8: Value Per Share
-
-```
-Fair Value Per Share = Equity Value / Shares Outstanding
-```
-
-**Shares outstanding** is the total number of shares that have been issued and are currently held by all investors. Dividing the total equity value by the share count converts the aggregate number into a per-share price comparable to the market quote.
-
-### When DCF shows N/A
-
-The result is suppressed (shown as N/A) when:
-- The cash flow statement cannot be fetched
-- Shares outstanding is unavailable
-- The computed equity value is negative (can happen when debt exceeds the discounted sum of future cash flows, e.g., heavily leveraged companies with declining FCF)
+Because DCF outputs are highly sensitive to WACC and growth rate, the script also prints a 5×5 sensitivity table showing the fair value across a range of ±4pp of each assumption. This helps you understand the distribution of possible outcomes rather than treating a single point estimate as authoritative.
 
 ---
 
-## 6. Method 2 — Comparable Company Analysis (Comps)
+## 7. Method 2 — Comparable Company Analysis (Comps)
 
 ### The core idea
 
 Rather than projecting future cash flows, this method asks: **what would the market pay for this company if it were priced like a typical company in its sector?**
 
-It works by taking the company's own financial metrics (earnings, revenue, etc.) and applying the *median valuation multiple* that the market assigns to companies in the same industry. The result is what the stock would be worth if it traded at a peer-average price.
-
-This is the approach investment bankers use constantly, because it reflects real market prices rather than theoretical models.
-
 ### Multiples used
 
-#### P/E — Price-to-Earnings Ratio
+The script now uses **five** multiples (up from four):
 
-The P/E ratio is the most widely quoted valuation multiple. It tells you how many dollars the market is willing to pay for every $1 of annual earnings.
-
+#### P/E (trailing) — Price-to-Earnings
 ```
-P/E = Stock Price / Earnings Per Share (EPS)
-```
-
-Implied price via sector median P/E:
-```
-Implied Price = EPS × Sector Median P/E
+Implied Price = Trailing EPS × Sector Median P/E
 ```
 
-**EPS (Earnings Per Share):** The company's total net profit divided by the number of shares outstanding. The script uses trailing (last 12 months) EPS, not forward-looking estimates.
-
-A high P/E often signals that investors expect strong future growth (they are paying a premium today for earnings they expect to be much larger tomorrow). A low P/E can mean the company is cheap, or that the market expects earnings to shrink.
+#### P/E (forward) — Forward Price-to-Earnings *(new)*
+```
+Implied Price = Forward EPS × Sector Median Forward P/E
+```
+Forward P/E is generally preferred by practitioners because it reflects expected future earnings rather than backward-looking results. Forward EPS is sourced from analyst consensus estimates via Yahoo Finance.
 
 #### EV/EBITDA — Enterprise Value to EBITDA
-
-This multiple is often preferred over P/E for comparisons across companies with different capital structures (different amounts of debt), because it looks at the whole business, not just the equity portion.
-
-**Enterprise Value (EV):** The total cost to buy the whole business — equity plus debt, minus cash. Cash is subtracted because an acquirer would immediately get it back.
-
-```
-EV = Market Cap + Total Debt − Cash
-```
-
-**EBITDA:** Earnings Before Interest, Taxes, Depreciation, and Amortisation. It is a rough proxy for operating cash generation before accounting and financing decisions:
-- Subtracting **interest** removes the effect of how the company is financed
-- Subtracting **taxes** removes country/structure effects
-- Subtracting **depreciation and amortisation** removes non-cash charges related to how the company accounts for its assets
-
-```
-EV/EBITDA = Enterprise Value / EBITDA
-```
-
-To derive an implied price:
 ```
 Implied EV = EBITDA × Sector Median EV/EBITDA
-Implied Equity Value = Implied EV − Company's Actual Debt + Company's Actual Cash
-Implied Price Per Share = Implied Equity Value / Shares Outstanding
+Implied Price = (Implied EV − Debt + Cash) / Shares
 ```
 
-#### P/S — Price-to-Sales Ratio
-
-The P/S ratio compares the company's market cap to its annual revenue. It is useful for companies that are not yet profitable (no EPS or EBITDA to measure), or for comparing companies with widely different margin profiles.
-
+#### P/S — Price-to-Sales
 ```
-P/S = Market Cap / Annual Revenue
+Implied Price = (Revenue × Sector Median P/S) / Shares
 ```
 
-Implied price:
-```
-Implied Price = (Revenue × Sector Median P/S) / Shares Outstanding
-```
-
-P/S is a weaker standalone measure of value than P/E or EV/EBITDA because two companies with the same revenue can have very different profit margins — a company keeping 30 cents of every revenue dollar is worth far more than one keeping 3 cents.
-
-#### P/B — Price-to-Book Ratio
-
-The P/B ratio compares the market price to the accounting value of the company's equity (what shareholders would receive if all assets were liquidated at book value and all liabilities paid off).
-
-```
-P/B = Stock Price / Book Value Per Share
-```
-
-Implied price:
+#### P/B — Price-to-Book
 ```
 Implied Price = Book Value Per Share × Sector Median P/B
 ```
 
-P/B is most meaningful for financial companies (banks, insurance) where assets and liabilities are financial instruments carried at or near market value. For tech or service companies whose main asset is their people and brand (which do not appear on the balance sheet), P/B can be very misleading.
+The Comps estimate is the simple average of whichever multiples could be computed. The Confidence rating reflects how many multiples were available (HIGH = 4+, MED = 2–3, LOW = 1).
 
 ### Sector median multiples
 
-The multiples used are hardcoded per sector based on long-run historical medians. They represent the typical valuation the market assigns to an average company in that sector:
-
-| Sector | P/E | EV/EBITDA | P/S | P/B |
-|---|---|---|---|---|
-| Technology | 28× | 18× | 5.5× | 5.0× |
-| Healthcare | 22× | 15× | 3.5× | 3.5× |
-| Financial Services | 14× | 12× | 2.5× | 1.5× |
-| Consumer Cyclical | 18× | 11× | 1.2× | 3.0× |
-| Consumer Defensive | 20× | 13× | 1.5× | 3.5× |
-| Industrials | 20× | 13× | 1.5× | 3.0× |
-| Energy | 12× | 8× | 1.0× | 1.5× |
-| Utilities | 18× | 11× | 2.0× | 1.8× |
-| Real Estate | 35× | 20× | 5.0× | 2.0× |
-| Basic Materials | 15× | 9× | 1.2× | 2.0× |
-| Communication Services | 20× | 12× | 2.5× | 3.0× |
-| Default (fallback) | 18× | 12× | 2.0× | 2.5× |
-
-The Comps method's final estimate is the **simple average of whichever multiples could be computed** (some may be skipped if the relevant metric is unavailable or negative).
+| Sector | P/E | Fwd P/E | EV/EBITDA | P/S | P/B |
+|---|---|---|---|---|---|
+| Technology | 28× | 24× | 18× | 5.5× | 5.0× |
+| Healthcare | 22× | 19× | 15× | 3.5× | 3.5× |
+| Financial Services | 14× | 12× | 12× | 2.5× | 1.5× |
+| Consumer Cyclical | 18× | 15× | 11× | 1.2× | 3.0× |
+| Consumer Defensive | 20× | 17× | 13× | 1.5× | 3.5× |
+| Industrials | 20× | 17× | 13× | 1.5× | 3.0× |
+| Energy | 12× | 10× | 8× | 1.0× | 1.5× |
+| Utilities | 18× | 16× | 11× | 2.0× | 1.8× |
+| Real Estate | 35× | 30× | 20× | 5.0× | 2.0× |
+| Basic Materials | 15× | 13× | 9× | 1.2× | 2.0× |
+| Communication Services | 20× | 17× | 12× | 2.5× | 3.0× |
+| Default (fallback) | 18× | 15× | 12× | 2.0× | 2.5× |
 
 ---
 
-## 7. Method 3 — Asset-Based Valuation
+## 8. Method 3 — Asset-Based Valuation
 
 ### The core idea
 
 This method ignores future earnings entirely and asks: **what is the company worth if you add up everything it owns and subtract everything it owes?**
 
-It is a floor-value estimate. In practice, most operating businesses trade significantly above their asset value, because what makes them valuable is not their physical stuff but their ability to generate future earnings — which the DCF and Comps methods attempt to capture. Asset-based valuation is most relevant for:
-- Holding companies (whose value is largely in owned securities)
-- Banks and insurance companies (whose assets are financial instruments)
-- Companies being considered for liquidation or acquisition
+It is a floor-value estimate. For most operating businesses (especially technology), asset-based valuations will look absurdly low relative to market price, because most of the value is in intangible assets — brand, software, talent, patents — that accounting rules do not put on the balance sheet.
 
-For growth companies (especially in technology), asset-based valuations will typically look absurdly low relative to the market price, because most of the value is in intangible assets — brand, software, talent, patents — that accounting rules do not put on the balance sheet.
+### Book Value and Tangible Book Value
 
-### Book Value
+**Book Value Per Share** = (Total Assets − Total Liabilities) / Shares
 
-**Book value** is the accounting value of shareholders' equity — what the balance sheet says shareholders are entitled to after all liabilities are paid:
+**Tangible Book Value Per Share** strips out goodwill and intangible assets, giving a more conservative recovery estimate.
 
-```
-Book Equity = Total Assets − Total Liabilities
-Book Value Per Share = Book Equity / Shares Outstanding
-```
-
-- **Total Assets** = everything the company owns or is owed: cash, inventory, receivables, property, equipment, investments, goodwill, and intangibles.
-- **Total Liabilities** = everything the company owes: accounts payable, loans, bonds, deferred revenue, lease obligations, and other obligations.
-
-Book value is a historical cost measure. Assets are recorded at what was paid for them, minus depreciation, not at what they could be sold for today. This can make book value either much higher or much lower than economic reality.
-
-### Tangible Book Value
-
-**Tangible book value** strips out assets that cannot be physically touched or independently sold:
-
-```
-Tangible Book Value = Book Equity − Goodwill − Intangible Assets
-```
-
-**Goodwill** is created when a company acquires another business for more than the fair value of its net identifiable assets. The excess is recorded on the balance sheet as goodwill. It represents things like brand recognition, customer relationships, and synergies — but if the acquisition sours, goodwill can be written down suddenly, destroying apparent value.
-
-**Intangible Assets** include patents, trademarks, licences, customer lists, and other non-physical assets that have been assigned a monetary value. Like goodwill, these can be hard to realise in a distressed situation.
-
-By excluding both, tangible book value gives a more conservative picture of what shareholders might actually recover in a worst-case liquidation scenario.
-
-### The Estimate
-
-The script averages book value per share and tangible book value per share:
-
+The estimate is the simple average of both:
 ```
 Asset-Based Estimate = (BVPS + Tangible BVPS) / 2
 ```
 
-This midpoint is used because book value overstates recovery value (assets are recorded at cost, not liquidation price) while tangible book value may be too conservative (some intangibles do have real resale value).
-
 ---
 
-## 8. Method 4 — Dividend Discount Model (DDM)
+## 9. Method 4 — Dividend Discount Model (DDM)
 
 ### When it applies
 
-The DDM **only runs for companies that pay dividends**. If the trailing annual dividend rate is zero, the method is skipped and the output notes "Company pays no dividend — DDM not applicable."
-
-Growth-stage companies (many technology and biotech firms) typically reinvest all profits rather than distributing them as dividends, so the DDM cannot be applied.
-
-### The core idea
-
-If a stock pays dividends indefinitely, and you can estimate both the dividend and how fast it will grow, you can compute the present value of the entire stream of future dividends. That sum is what the stock is worth to an investor who holds it forever.
+DDM **only runs for companies that pay dividends**. Growth-stage companies that reinvest all profits are skipped with a note.
 
 ### The Gordon Growth Model
-
-The DDM uses the **Gordon Growth Model** (also called the Constant Growth DDM), which assumes dividends grow at a constant rate forever:
 
 ```
 Value = D1 / (r − g)
 ```
 
 Where:
-- **D1** is next year's expected dividend
-- **r** is the required rate of return (what investors demand)
-- **g** is the perpetual dividend growth rate
+- **D1** = next year's expected dividend = D0 × (1 + g)
+- **r** = required return (CAPM cost of equity)
+- **g** = perpetual dividend growth rate (from historical CAGR, capped at 15%)
 
-This elegant formula is the result of summing an infinite geometric series of discounted dividend payments. When r > g (required return exceeds growth rate), the series converges to a finite number.
+The model is undefined when r ≤ g — this is flagged as a warning and the method is skipped.
 
-### D0 and D1
-
-**D0** (the trailing annual dividend) is the total dividends paid per share over the past 12 months, fetched from `trailingAnnualDividendRate` in Yahoo Finance.
-
-**D1** is the projected dividend for the coming year:
-
-```
-D1 = D0 × (1 + g)
-```
-
-For example, if the trailing annual dividend is $2.00 and the dividend is expected to grow at 5%, then D1 = $2.10.
-
-### Dividend Growth Rate (g)
-
-The script computes the historical dividend growth rate from Yahoo Finance's dividend payment history:
-
-1. The full history of dividend payments is fetched (quarterly for most US companies).
-2. Payments are resampled to annual totals.
-3. **The current calendar year is excluded** from this calculation — since the year is incomplete at any point mid-year, including it would make the annual total appear to have dropped sharply, producing a false negative growth rate.
-4. The most recent six complete years are used.
-5. CAGR is computed across those years, capped at 15% on the high end.
-
-If there are fewer than two years of dividend history, the script defaults to 4% growth.
-
-### Required Return (r)
-
-The required return is calculated using **CAPM** (the same formula used in the DCF for cost of equity):
-
-```
-r = Risk-Free Rate + Beta × Market Risk Premium
-```
-
-This represents the minimum return an investor should demand for holding this stock, given its risk level relative to the broader market.
-
-### Why the DDM can fail: the r ≤ g problem
-
-The Gordon Growth Model breaks down mathematically when the dividend growth rate equals or exceeds the required return:
-
-```
-Value = D1 / (r − g)
-```
-
-If g ≥ r, the denominator is zero or negative, producing an infinite or negative value — which is economically meaningless. In practice this can happen for companies with very high historical dividend growth rates (which often are not sustainable) combined with a low beta (which makes CAPM assign a low required return). When this occurs, the script notes "DDM undefined" and skips the method.
+**Note:** The current partial calendar year is excluded from the dividend growth calculation to avoid a falsely negative CAGR from an incomplete year's data.
 
 ---
 
-## 9. The Summary and Verdict
+## 10. Method 5 — Analyst Consensus
+
+### What it measures
+
+This method uses the **average price target** set by professional equity analysts who cover the stock. Analyst targets are forward-looking and incorporate qualitative judgements (competitive position, management quality, industry outlook) that quantitative models like DCF cannot easily capture.
+
+### Data source
+
+Price targets are fetched from `targetMeanPrice`, `targetHighPrice`, `targetLowPrice`, and `numberOfAnalystOpinions` fields in Yahoo Finance, which aggregates sell-side analyst estimates.
+
+### Confidence rating
+
+| Analysts | Confidence |
+|---|---|
+| 10 or more | HIGH |
+| 4–9 | MED |
+| 1–3 | LOW (warning issued) |
+
+### Interpretation
+
+Analyst targets reflect consensus market opinion rather than an independent fundamental calculation. They can be biased upward (analysts covering a stock often have investment-banking relationships with the company), and they tend to lag price moves — targets are typically updated quarterly. Use this method as a reference point for what the market community expects, not as an independent valuation.
+
+---
+
+## 11. DCF Sensitivity Table
+
+The DCF fair value is extremely sensitive to its two key assumptions: FCF growth rate and WACC. A change of 1 percentage point in either can shift the result by 20–40%. The sensitivity table makes this transparent.
+
+### How to read it
+
+The table shows a 5×5 grid. Rows vary the FCF growth rate from −4pp to +4pp around the base estimate; columns vary WACC from −2pp to +2pp. The underlined cell corresponds to the actual assumptions used.
+
+- **Green** = that combination implies the stock is currently undervalued (fair value > market price)
+- **Red** = that combination implies the stock is currently overvalued
+- **Yellow** = within ±5% of market price
+
+### What to look for
+
+A "robust" undervaluation signal means most cells are green — the stock looks cheap across a wide range of assumptions. If only a narrow band of optimistic assumptions produces a green result, the DCF thesis is fragile.
+
+Suppress this table with `--no-sensitivity` for a more compact report.
+
+---
+
+## 12. Quality Metrics
+
+The Quality Metrics panel shows financial health indicators that are not part of any valuation method but help you assess whether the assumptions embedded in those methods are credible.
+
+### ROIC vs WACC Spread
+
+**ROIC** (Return on Invested Capital) measures how much profit the company earns per dollar of capital deployed:
+
+```
+ROIC = NOPAT / Invested Capital
+NOPAT = EBIT × (1 − tax rate)
+Invested Capital ≈ Total Assets − Current Liabilities
+```
+
+The **ROIC–WACC spread** is the most important single indicator of value creation:
+
+- **Positive spread (ROIC > WACC)**: the company earns more on its capital than it costs to raise that capital — it is creating economic value. A DCF with aggressive growth assumptions is more credible for companies with high positive spreads.
+- **Negative spread (ROIC < WACC)**: the company destroys value with every dollar it invests. Aggressive growth projections are a red flag for these companies — growing faster just destroys more value.
+
+### Gross Margin Trend
+
+Gross margin = Gross Profit / Revenue. The trend over the available history (up to 4 years) is shown with a directional indicator:
+
+- **↑ (rising)**: the company is either gaining pricing power or improving operational efficiency — positive signal for FCF growth assumptions
+- **↓ (falling)**: competitive pressure or cost inflation is eroding margins — DCF growth projections may be optimistic
+
+### Piotroski F-Score
+
+The Piotroski F-Score is a 9-point checklist of financial health signals, computed from the most recent two years of balance sheet, income statement, and cash flow data. Each signal scores 1 (pass) or 0 (fail):
+
+| Signal | What it checks |
+|---|---|
+| F1 ROA > 0 | Is the company currently profitable (positive return on assets)? |
+| F2 OCF > 0 | Is the company generating positive operating cash flow? |
+| F3 ΔROA > 0 | Is profitability improving year-over-year? |
+| F4 Low accruals | Is cash flow quality high (OCF > net income)? High accruals can signal earnings manipulation. |
+| F5 Leverage ↓ | Is the company reducing its debt load relative to assets? |
+| F6 Current ratio ↑ | Is short-term liquidity improving? |
+| F7 No dilution | Did the company avoid issuing significant new shares (>2% dilution)? |
+| F8 Gross margin ↑ | Is gross margin improving? |
+| F9 Asset turnover ↑ | Is the company using its assets more efficiently to generate revenue? |
+
+**Interpretation:**
+- **7–9 (strong)**: financially healthy, positive momentum across most dimensions
+- **5–6 (neutral)**: mixed signals; look at individual items
+- **0–4 (weak)**: multiple warning signs; treat valuation estimates with extra caution
+
+### Ownership
+
+- **Institutional ownership**: percentage of shares held by funds, pension plans, and other institutional investors. Very low institutional ownership (<15%) can indicate limited analyst coverage or known issues. Very high (>90%) concentrates selling pressure if sentiment shifts.
+- **Insider ownership**: percentage held by directors and senior management. Higher insider ownership generally aligns management incentives with shareholders.
+
+---
+
+## 13. The Summary and Verdict
 
 ### Simple average
 
-Once all methods have run, the script collects the valid results (methods that produced a positive value) and takes their **simple arithmetic mean** — each method is weighted equally.
+All methods that produced a positive result are averaged with equal weights.
 
-This is deliberately unsophisticated. You could argue that the DCF deserves more weight because it is the most theoretically grounded, or that Comps deserves more weight because it reflects actual market prices. Rather than imposing an opinion on that debate, the script lets you see all four results individually and form your own view.
+### Weighted average
+
+A secondary estimate using configurable weights (default: DCF 35%, Comps 25%, Asset-Based 15%, DDM 15%, Analyst 10%). Override with `--weights`. The weighting reflects the general view that DCF is most theoretically grounded while asset-based value is a floor, not a target. Change the weights to reflect your own view of which methods are most reliable for the specific company type.
 
 ### Fair value range
 
-A single point estimate of fair value gives a false impression of precision. The true value of a company is genuinely uncertain, and even small changes in assumptions produce large swings in the result.
-
-The script widens the average into a band of **±15%** around the mean:
+The simple average is widened into a **±15% band** to acknowledge valuation uncertainty:
 
 ```
-Fair Value Floor = Average × 0.85
+Fair Value Floor   = Average × 0.85
 Fair Value Ceiling = Average × 1.15
 ```
 
-This acknowledges the inherent uncertainty without pretending to know exactly where the true value lies.
-
 ### Verdict
-
-The current market price is compared against this band:
 
 | Price position | Verdict |
 |---|---|
-| Below the floor (price < floor) | **UNDERVALUED** |
-| Within the band (floor ≤ price ≤ ceiling) | **FAIRLY VALUED** |
-| Above the ceiling (price > ceiling) | **OVERVALUED** |
+| Below the floor | **UNDERVALUED** |
+| Within the band | **FAIRLY VALUED** |
+| Above the ceiling | **OVERVALUED** |
 
-The percentage shown in the verdict tells you how far outside the range the price sits. For example, "trades 29% above the fair value ceiling" means the market is pricing the stock almost a third higher than the top of the model's estimated range.
-
-These verdicts are outputs of a model, not investment recommendations. A stock can be "overvalued" by every fundamental metric and continue rising for years. The market is also incorporating information the model does not have — growth potential, competitive position, management quality, sentiment — so consistent overvaluation sometimes reflects justified optimism rather than speculative excess.
+The verdict uses the simple average band, not the weighted average, so it is not affected by `--weights`.
 
 ---
 
-## 10. Warnings and Missing Data
+## 14. Batch Mode and Export
 
-The warnings panel at the bottom of the report collects every data quality issue and modelling caveat encountered. You should read it before drawing conclusions.
+### Batch comparison table
+
+When you run with multiple tickers, a comparison table is printed at the end showing all tickers side by side with their per-method estimates, average, and verdict. Colors follow the same green/yellow/red convention as individual reports.
+
+Use `--summary-only` to skip per-ticker detail and print only this table.
+
+### JSON export
+
+`--json` prints a structured JSON array to stdout. Each element has:
+```json
+{
+  "ticker": "AAPL",
+  "name": "Apple Inc.",
+  "price": 189.30,
+  "sector": "Technology",
+  "methods": {
+    "DCF":  { "value": 172.40, "assumptions": {...}, "warnings": [] },
+    "Comps": { "value": 198.10, ... },
+    ...
+  },
+  "warnings": []
+}
+```
+
+### CSV export
+
+`--csv` prints a header row plus one data row per ticker with columns: Ticker, Name, Price, Sector, DCF, Comps, Asset-Based, DDM, Analyst, SimpleAverage.
+
+---
+
+## 15. Data Caching
+
+To avoid hammering Yahoo Finance on repeated runs (e.g. varying `--growth` or `--wacc`), fetched data is cached locally at:
+
+```
+~/.stock_value_cache/{TICKER}_{DATE}.json
+```
+
+Cache files expire after **24 hours**. On cache hit, the report notes "(using cached data from today)".
+
+To bypass the cache: `--no-cache`. Stale cache files (from prior dates) are left in place and will not be loaded — they can be cleaned with `rm ~/.stock_value_cache/*.json`.
+
+DataFrames (cash flow, income statement, balance sheet) and dividend history are serialised to JSON and reconstructed on load, so all valuation methods work identically from cache as from a live fetch.
+
+---
+
+## 16. Warnings and Missing Data
+
+The Warnings panel at the bottom collects every data quality issue and modelling caveat. Always read it.
 
 ### Common warnings and what they mean
 
 **"Historical FCF CAGR is negative (−X%). DCF projects declining cash flows."**
-The company's free cash flow has been shrinking over the past few years. The DCF is projecting this trend forward, which produces a conservative (low) estimate. This may be realistic, or it may reflect a temporary trough. Look at why FCF fell — was it a one-time event (large acquisition, one-off write-off) or a structural decline?
+The company's FCF has been shrinking. The DCF projects this forward — which may be realistic or may reflect a temporary trough. Look at why FCF fell.
 
 **"Most-recent FCF is negative ($−X.XXB) — DCF estimate unreliable."**
-The company burned more cash than it generated in its most recent fiscal year. A DCF anchored on negative FCF will produce either a negative or near-zero valuation, which is technically valid but hard to interpret. This often happens to companies in an investment phase (rapid capex, R&D heavy) rather than permanent value destruction.
+The company burned more cash than it generated. A DCF anchored on negative FCF produces unreliable results.
 
 **"Required return (X%) ≤ dividend growth (X%) — DDM undefined."**
-The historical dividend growth rate is too high relative to the CAPM required return. This can indicate unsustainably rapid dividend growth, or a low-beta stock (like a utility) where CAPM assigns a low required return.
+Historical dividend growth is too high relative to the CAPM required return for the Gordon Growth Model to converge.
 
 **"Company pays no dividend — DDM not applicable."**
-Not an error — simply noting that one method was skipped because it requires dividends to exist.
+Normal for non-dividend payers — not an error.
+
+**"Only N analyst(s) covering this stock — low confidence."**
+The analyst consensus is based on very few opinions. Small-cap and international stocks often have limited coverage.
+
+**"No analyst price targets available."**
+Yahoo Finance did not return any consensus target for this ticker. Common for ETFs, very small caps, and OTC stocks.
 
 **"Intangibles/goodwill breakdown unavailable; tangible BV = book BV."**
-The balance sheet data returned did not include a separate goodwill or intangibles figure, so the tangible book value calculation falls back to the regular book value. The Asset-Based estimate may be overstated as a result.
+The balance sheet did not include a separate intangibles/goodwill figure. The Asset-Based estimate may be overstated.
 
-**"Cash flow statement is empty" / "Balance sheet is empty."**
-Yahoo Finance did not return data for that statement. This can happen for very small companies, foreign-listed companies, ETFs, recently listed companies, or when the Yahoo Finance API is temporarily unavailable. Try running the script again if you suspect a temporary outage.
+**"Cash flow statement / Balance sheet is empty."**
+Yahoo Finance returned no data. Can happen for very small companies, recently listed companies, ETFs, or during API outages. Try again or use `--no-cache`.
 
 ---
 
-## 11. Limitations and How to Interpret Results
+## 17. Limitations and How to Interpret Results
 
 ### These are estimates, not facts
 
-Every model output is only as good as its inputs and assumptions. The inputs come from Yahoo Finance (which can have errors or lags) and the assumptions are generalised (the sector median multiples, the 5% market risk premium, the 21% tax rate). Treat the results as a calibrated estimate, not a precise truth.
+Every model output is only as good as its inputs and assumptions. Treat results as a calibrated estimate, not a precise truth.
 
 ### Different methods suit different companies
 
 | Company type | Most reliable methods | Least reliable |
 |---|---|---|
 | Profitable, stable, pays dividend | DCF, DDM, Comps | — |
-| Profitable, no dividend | DCF, Comps | DDM (N/A) |
-| Pre-profit / high growth | Comps (P/S) | DCF, DDM, Asset-Based |
-| Financial company (bank, insurer) | Asset-Based, P/B Comps | DCF (operating CF is complex) |
-| Capital-heavy (manufacturing, utilities) | DCF, Asset-Based | P/S (margins distort it) |
-| Acquisition-heavy (lots of goodwill) | DCF, Comps | Asset-Based (goodwill deflates it) |
+| Profitable, no dividend | DCF, Comps, Analyst | DDM (N/A) |
+| Pre-profit / high growth | Comps (P/S), Analyst | DCF, DDM, Asset-Based |
+| Financial company (bank, insurer) | Asset-Based, P/B Comps | DCF (OCF is complex) |
+| Capital-heavy (manufacturing, utilities) | DCF, Asset-Based | P/S |
+| Acquisition-heavy (lots of goodwill) | DCF, Comps, Analyst | Asset-Based (goodwill deflates it) |
 
-### The DCF is extremely sensitive to WACC and growth rate
+### The DCF is highly sensitive to assumptions
 
-Small changes in WACC or terminal growth rate produce enormous changes in the output — this is called **model sensitivity**. A stock can appear cheap at a 9% WACC and expensive at a 10% WACC. If the computed WACC seems too low or high for the company (for example, because beta is an outlier), the DCF result may be unreliable.
+Use the sensitivity table to understand the range of plausible outcomes. A stock is convincingly cheap only when it looks cheap across most of the sensitivity table, not just at the most optimistic corner.
 
-### Comps multiples are backward-looking market averages
+### Comps multiples are backward-looking averages
 
-The sector medians are long-run historical figures. They do not adjust for the current interest rate environment (which strongly affects appropriate P/E ratios), for whether the sector is currently in a boom or a bust, or for how the specific company compares to the average peer. An exceptional company within its sector should trade at a premium to the median multiple; a laggard should trade at a discount.
+The sector medians do not adjust for the current interest rate environment (which strongly affects P/E levels) or whether this specific company is above-average or below-average within its sector.
+
+### Analyst targets can be biased and lagging
+
+Analysts covering a company often have investment-banking relationships with it, creating upward bias. Targets are typically updated quarterly and can lag large price moves by weeks.
 
 ### Asset-based valuation rarely reflects true economic value
 
-For most operating businesses, the balance sheet dramatically understates value (brands, talent, and software don't appear) or overstates it (goodwill and intangibles may be worth far less than stated if the business deteriorates). Use it as a floor, not a target.
+For most operating businesses, the balance sheet dramatically understates economic value (intangible assets and brands don't appear) or overstates it (goodwill and intangibles may be worthless if the business deteriorates). Use it as a floor.
 
 ### The verdict is a model output, not investment advice
 
-A verdict of UNDERVALUED means the model thinks the stock is cheap relative to its fundamentals based on the inputs it has — it does not mean the stock will go up. Markets can stay irrational longer than you can stay solvent. Always consider:
+A verdict of UNDERVALUED means the model thinks the stock is cheap relative to its fundamentals — it does not mean the stock will go up. Always consider:
 - Is the market aware of this gap, and if so, why hasn't it closed?
-- Are there material risks the model doesn't capture (regulatory, competitive, technology disruption)?
-- Is the business in a declining industry where low valuation is warranted?
+- Are there material risks the model doesn't capture?
+- Is the business in structural decline where low valuation is warranted?
 
 ---
 
-## 12. Hardcoded Assumptions Reference
+## 18. Hardcoded Assumptions Reference
 
-These values are fixed in the script. If you want to adjust them, find the constants at the top of `valuation.py`:
+These constants are at the top of `valuation.py`:
 
 | Constant | Value | Description |
 |---|---|---|
-| `MARKET_RISK_PREMIUM` | 5.0% | Expected excess return of equities over risk-free bonds |
-| `TERMINAL_GROWTH_RATE` | 2.5% | Perpetual FCF growth rate after year 10 in DCF |
+| `MARKET_RISK_PREMIUM` | 5.0% | Expected excess return of equities over risk-free bonds (Damodaran US estimate) |
+| `TERMINAL_GROWTH_RATE` | 2.5% | Perpetual FCF growth rate after the DCF projection horizon |
 | `COST_OF_DEBT` | 5.0% | Pre-tax cost of debt used in WACC (flat estimate) |
 | `CORPORATE_TAX_RATE` | 21.0% | US statutory corporate tax rate for debt tax shield |
-| `DCF_YEARS` | 10 | Number of years projected in the DCF |
+| `DCF_YEARS` | 10 | Default projection years in DCF (override with `--years`) |
 | `FAIR_VALUE_BAND` | ±15% | Width of the fair value range around the average |
+| `CACHE_TTL` | 86400s | Cache time-to-live (24 hours) |
 | `rf` fallback | 4.5% | Risk-free rate used if Treasury yield fetch fails |
 | `beta` fallback | 1.0 | Beta used if Yahoo Finance does not report one |
 | `div_growth` fallback | 4.0% | Dividend growth rate used if history is insufficient |
-| `safe_cagr` cap | 25% (FCF), 15% (dividends) | Maximum allowed growth rate in each context |
-| `safe_cagr` floor | −20% | Minimum allowed growth rate |
-| `wacc` floor | 6% | Minimum WACC to prevent inflated valuations |
+| `safe_cagr` FCF cap | 25% | Maximum FCF growth rate allowed in DCF |
+| `safe_cagr` dividend cap | 15% | Maximum dividend growth rate in DDM |
+| `safe_cagr` floor | −20% | Minimum growth rate in either context |
+| WACC floor | 6% | Minimum WACC to prevent inflated valuations |
+| Default weights | DCF 35%, Comps 25%, Asset-Based 15%, DDM 15%, Analyst 10% | Used for the weighted average (override with `--weights`) |
