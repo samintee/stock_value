@@ -53,6 +53,7 @@ yfinance >= 1.3.0
 rich >= 15.0.0
 numpy >= 1.24.0
 pandas >= 2.0.0
+streamlit >= 1.38.0
 ```
 
 ### Install dependencies
@@ -61,7 +62,29 @@ pandas >= 2.0.0
 pip install -r requirements.txt
 ```
 
-### Run the script
+### Graphical interface (recommended)
+
+```bash
+python3 -m streamlit run app.py
+```
+
+This opens a browser tab with two modes, selectable from the sidebar:
+
+- **Fetch from internet** — enter one or more ticker symbols or company names (comma- or
+  space-separated for a batch comparison), and the app pulls live data from Yahoo Finance
+  and computes all five valuation methods, the DCF sensitivity grid, quality metrics, and
+  the summary verdict — same as the CLI report, but interactive.
+- **Manual input** — type in every variable by hand (price, shares outstanding, FCF,
+  growth rate, beta, EPS, book value, dividend, analyst targets, etc.) and the app runs
+  the same five methods (DCF, Comps, Asset-Based, DDM, Analyst Consensus) on your numbers.
+  Useful for stress-testing assumptions, valuing private/unlisted companies, or working
+  offline. Any field left blank simply causes that method to be skipped, exactly as when
+  data is missing from Yahoo Finance.
+
+Both modes share the sidebar settings (DCF projection years, sensitivity/quality toggles,
+method weights) and offer JSON/CSV download buttons for the results.
+
+### Run the CLI
 
 Interactive mode (prompted for a ticker):
 ```bash
