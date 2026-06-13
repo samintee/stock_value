@@ -4,6 +4,9 @@
 
 1. [What This Tool Does](#1-what-this-tool-does)
 2. [Installation and Usage](#2-installation-and-usage)
+   - [Step-by-step: graphical interface, "Fetch from internet" mode](#step-by-step-graphical-interface-fetch-from-internet-mode)
+   - [Step-by-step: graphical interface, "Manual input" mode](#step-by-step-graphical-interface-manual-input-mode)
+   - [Step-by-step: command line](#step-by-step-command-line)
 3. [CLI Reference](#3-cli-reference)
 4. [How Data Is Fetched](#4-how-data-is-fetched)
 5. [Reading the Output](#5-reading-the-output)
@@ -20,6 +23,7 @@
 16. [Warnings and Missing Data](#16-warnings-and-missing-data)
 17. [Limitations and How to Interpret Results](#17-limitations-and-how-to-interpret-results)
 18. [Hardcoded Assumptions Reference](#18-hardcoded-assumptions-reference)
+19. [Troubleshooting](#19-troubleshooting)
 
 ---
 
@@ -59,6 +63,15 @@ streamlit >= 1.38.0
 ### Install dependencies
 
 ```bash
+pip install -r requirements.txt
+```
+
+If `python3` or `pip` point to a system Python that you'd rather not modify, create a
+virtual environment first:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
@@ -103,6 +116,91 @@ python3 valuation.py AAPL MSFT GOOGL
 
 Both ticker symbols and company names work. If you enter a name, the script searches Yahoo Finance and picks the most likely US-listed equity match.
 
+### Step-by-step: graphical interface, "Fetch from internet" mode
+
+1. Run `python3 -m streamlit run app.py`. Streamlit prints a local URL (typically
+   `http://localhost:8501`) and opens it in your browser automatically. If it doesn't,
+   open that URL manually.
+2. In the sidebar, leave the mode set to **Fetch from internet** (the default).
+3. (Optional) Adjust the sidebar **Display settings**:
+   - **DCF projection years** — how many years the DCF projects forward (default 10).
+   - **Show DCF sensitivity table** / **Show quality metrics** — toggle these sections off
+     for a more compact report.
+   - Expand **Method weights** to change the weighted-average inputs (defaults match the
+     table in [§13](#13-the-summary-and-verdict)).
+4. In the main panel, type one or more tickers or company names into the text box, e.g.
+   `AAPL` or `AAPL, MSFT, GOOGL` (commas or spaces both work).
+5. (Optional) Check **Use cached data (24h)** to reuse a same-day local cache instead of
+   re-fetching from Yahoo Finance (see [§15](#15-data-caching)).
+6. (Optional) Check **Override FCF growth** and/or **Override WACC** and enter a
+   percentage to stress-test the DCF with your own assumptions — equivalent to the CLI's
+   `--growth` and `--wacc` flags.
+7. Click **Analyze**. A spinner shows progress while the risk-free rate, ticker
+   resolution, and financial data are fetched.
+8. Read the results for each ticker, in order: header metrics, the Valuation Results
+   table and bar chart, the DCF sensitivity table, the "Assumptions by method" expander,
+   Quality Metrics, the Summary panel with the verdict, and the Warnings expander.
+9. If you entered more than one ticker, scroll past the per-ticker reports to the
+   **Batch Comparison** table.
+10. Use **Download JSON** / **Download CSV** to save the results.
+11. To stop the app, return to the terminal and press `Ctrl+C`.
+
+### Step-by-step: graphical interface, "Manual input" mode
+
+Use this mode to value a private/unlisted company, to stress-test assumptions on a known
+company without touching live data, or to work offline.
+
+1. In the sidebar, select **Manual input**.
+2. Fill in **Company & market data**: name (optional), sector, current share price,
+   shares outstanding, beta, risk-free rate, total debt, and cash. These feed every
+   method (WACC, market cap, net cash, etc.).
+3. Fill in **1. Discounted Cash Flow (DCF)**: the most recent year's free cash flow and
+   an FCF growth rate. Unlike the CLI/fetch mode, this growth rate is *always* used as
+   entered — there's no historical cash-flow series to compute a CAGR from. Optionally
+   check **Override WACC** to set it directly instead of computing it via CAPM.
+4. Fill in **2. Comparable Company Analysis (Comps)**: trailing EPS, forward EPS,
+   revenue, and EBITDA. If you selected sector **Custom** in step 2, a row of custom
+   multiple inputs (P/E, Forward P/E, EV/EBITDA, P/S, P/B) appears — use this to model a
+   peer group that doesn't match any built-in sector in
+   [§7](#7-method-2--comparable-company-analysis-comps).
+5. Fill in **3. Asset-Based Valuation**: book value per share, and optionally tangible
+   book value per share (leave at 0 to use book value for both).
+6. Fill in **4. Dividend Discount Model (DDM)**: trailing annual dividend per share and a
+   dividend growth rate. Leave the dividend at 0 if the company doesn't pay one — DDM
+   will be skipped.
+7. Fill in **5. Analyst Consensus**: mean/high/low price targets and number of analysts,
+   if known. Leave at 0 to skip this method.
+8. (Optional) Expand **Optional — ownership** to enter institutional/insider ownership
+   percentages, used only in Quality Metrics.
+9. Click **Calculate**.
+10. Read the results — same layout as fetch mode, except Confidence always reads
+    **MANUAL INPUT** since there's no live data to grade.
+11. Use **Download JSON** / **Download CSV** to save the results.
+
+Any field left at its default (0 or blank) causes that method to be skipped, exactly as
+if the data were missing from Yahoo Finance — check the Warnings expander to see what was
+skipped and why.
+
+### Step-by-step: command line
+
+1. Run `python3 valuation.py AAPL` to analyze a single ticker, or
+   `python3 valuation.py AAPL MSFT GOOGL` for a batch.
+2. If you run `python3 valuation.py` with no arguments, you'll be prompted
+   `Enter company name or ticker:`. This prompt accepts **one** ticker or company name —
+   for multiple tickers, pass them as command-line arguments instead.
+3. The script resolves each ticker/name and prints `✔ <input> → <TICKER>` for each
+   successful match, then fetches the live risk-free rate.
+4. Read the printed report top to bottom: header panel, Valuation Results table, DCF
+   sensitivity table, per-method assumptions panels, Quality Metrics, Summary panel, and
+   Warnings panel (see [§5](#5-reading-the-output) for what each section means).
+5. For a batch (2+ tickers), a comparison table is printed after the individual reports —
+   or use `--summary-only` to print just that table.
+6. Add flags as needed to override assumptions or change output format — see
+   [§3](#3-cli-reference) for the full list, e.g.:
+   ```bash
+   python3 valuation.py AAPL --growth 0.08 --wacc 0.11 --json
+   ```
+
 ---
 
 ## 3. CLI Reference
@@ -141,6 +239,15 @@ usage: valuation [-h] [--growth RATE] [--wacc RATE] [--years N]
 | Variable | Description |
 |---|---|
 | `FRED_API_KEY` | If set, the 10-year Treasury rate is fetched from the FRED API (Federal Reserve) instead of Yahoo Finance. FRED is more reliable and authoritative for this data. Get a free key at [fred.stlouisfed.org](https://fred.stlouisfed.org/). |
+
+Set it for the current shell session before running either the CLI or the GUI:
+
+```bash
+export FRED_API_KEY=your_key_here
+python3 valuation.py AAPL
+# or
+python3 -m streamlit run app.py
+```
 
 ### Examples
 
@@ -337,6 +444,11 @@ The Comps estimate is the simple average of whichever multiples could be compute
 | Basic Materials | 15× | 13× | 9× | 1.2× | 2.0× |
 | Communication Services | 20× | 17× | 12× | 2.5× | 3.0× |
 | Default (fallback) | 18× | 15× | 12× | 2.0× | 2.5× |
+
+In the GUI's Manual input mode, selecting sector **Custom** replaces this lookup with
+five number inputs (P/E, Forward P/E, EV/EBITDA, P/S, P/B) so you can model a peer group
+that doesn't fit any of the rows above. This option is not available via the CLI or the
+"Fetch from internet" mode, both of which always use the company's actual sector.
 
 ---
 
@@ -559,6 +671,16 @@ To bypass the cache: `--no-cache`. Stale cache files (from prior dates) are left
 
 DataFrames (cash flow, income statement, balance sheet) and dividend history are serialised to JSON and reconstructed on load, so all valuation methods work identically from cache as from a live fetch.
 
+### A second cache layer in the GUI
+
+The Streamlit app additionally caches ticker resolution, the risk-free rate, and (when
+"Use cached data" is checked) financial data in memory for **1 hour per session**, via
+`@st.cache_data(ttl=3600)`. This is separate from the 24-hour file cache above and is
+*not* controlled by the "Use cached data" checkbox for ticker resolution or the
+risk-free rate — those are always memoized for up to an hour. If you need a fully fresh
+fetch in the GUI, restart the Streamlit server (`Ctrl+C` then re-run) in addition to
+unchecking "Use cached data".
+
 ---
 
 ## 16. Warnings and Missing Data
@@ -637,7 +759,7 @@ A verdict of UNDERVALUED means the model thinks the stock is cheap relative to i
 
 ## 18. Hardcoded Assumptions Reference
 
-These constants are at the top of `valuation.py`:
+These constants are at the top of `core.py` (imported by both `valuation.py` and `app.py`):
 
 | Constant | Value | Description |
 |---|---|---|
@@ -656,3 +778,45 @@ These constants are at the top of `valuation.py`:
 | `safe_cagr` floor | −20% | Minimum growth rate in either context |
 | WACC floor | 6% | Minimum WACC to prevent inflated valuations |
 | Default weights | DCF 35%, Comps 25%, Asset-Based 15%, DDM 15%, Analyst 10% | Used for the weighted average (override with `--weights`) |
+
+---
+
+## 19. Troubleshooting
+
+**`ModuleNotFoundError: No module named 'yfinance'` (or `rich`, `streamlit`, etc.)**
+Dependencies aren't installed in the Python environment you're running. Re-run
+`pip install -r requirements.txt`, and if you're using a virtual environment, make sure
+it's activated first (see [§2](#2-installation-and-usage)).
+
+**`Could not resolve 'XYZ' — skipped.`**
+The ticker or company name didn't match a US-listed equity on Yahoo Finance
+(see [§4 Ticker resolution](#4-how-data-is-fetched)). Try the exact ticker symbol, or
+check the spelling of the company name.
+
+**No price data / empty report for a valid ticker**
+Yahoo Finance occasionally returns empty data, especially for very small companies,
+recently listed companies, ETFs, or during temporary API outages. Try again after a
+short wait, and pass `--no-cache` (CLI) or uncheck "Use cached data" (GUI) so a stale
+empty result isn't reused.
+
+**Streamlit doesn't open a browser tab, or "port already in use"**
+Open the URL printed in the terminal manually (usually `http://localhost:8501`). If the
+default port is busy, run on a different port:
+```bash
+python3 -m streamlit run app.py --server.port 8502
+```
+
+**Results look frozen / don't change after editing inputs in the GUI**
+The GUI memoizes ticker resolution, the risk-free rate, and (optionally) financial data
+for up to an hour per session — see [§15](#15-data-caching). Restart the Streamlit
+server for a fully clean slate.
+
+**Numbers seem wildly off from what you expected**
+Expand "Assumptions by method" and check the inputs that fed each calculation — a
+single bad input (e.g. shares outstanding in the wrong units) can throw off every
+method. Also check the Warnings panel for anything that was skipped or defaulted.
+
+**Clearing the local data cache**
+```bash
+rm ~/.stock_value_cache/*.json
+```
