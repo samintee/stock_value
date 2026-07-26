@@ -11,14 +11,20 @@ import math
 import os
 import time
 import warnings
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-
-warnings.filterwarnings("ignore")
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
+
+# yfinance is noisy on import and during fetches (urllib3/pandas chatter that the
+# caller can do nothing about). Suppress only that, and only here — a blanket
+# filterwarnings("ignore") at module scope hides real deprecations from every
+# program that imports this module, which is how the pandas 3 `errors="ignore"`
+# removal below went unnoticed until the cache had been silently dead for a while.
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    import yfinance as yf
 
 CACHE_DIR = Path.home() / ".stock_value_cache"
 CACHE_TTL = 86_400  # 24 hours
@@ -46,10 +52,29 @@ TERMINAL_GROWTH_RATE = 0.025
 COST_OF_DEBT         = 0.05
 CORPORATE_TAX_RATE   = 0.21
 DCF_YEARS            = 10
+
+# Fair-value band. FAIR_VALUE_BAND is the *minimum* half-width; when the surviving
+# methods disagree the band widens toward FAIR_VALUE_BAND_MAX in proportion to that
+# disagreement, so "the methods span 3×" no longer reports the same ±15% confidence
+# as "the methods agree within 2%".
 FAIR_VALUE_BAND      = 0.15
+FAIR_VALUE_BAND_MAX  = 0.40
+
+# A method whose estimate is more than OUTLIER_RATIO× away from the median of the
+# other methods is treated as structurally inapplicable to this company rather than
+# as a valid opinion, and is excluded from the central estimate (it is still shown).
+# This is what stops a $4.50 book value on an asset-light company from dragging the
+# average of $186/$138 estimates down far enough to flip the verdict.
+OUTLIER_RATIO             = 2.5
+MIN_METHODS_FOR_OUTLIERS  = 3
+
+# Warn when this much of the DCF value comes from the terminal value: past this
+# point the "10-year projection" is mostly a perpetuity in disguise.
+TERMINAL_SHARE_WARN = 0.75
 
 RF_FALLBACK   = 0.045
 BETA_FALLBACK = 1.0
+CAGR_FALLBACK = 0.05
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -84,7 +109,10 @@ def _deserialize_df(d: dict) -> pd.DataFrame:
         cols = d["columns"]
     df = pd.DataFrame(d["data"], index=d["index"], columns=cols)
     for col in df.columns:
-        df[col] = pd.to_numeric(df[col], errors="ignore")
+        # errors="coerce", not "ignore": the latter was removed in pandas 3.0 and
+        # raises. Financial-statement cells are numeric-or-missing, so coercing an
+        # unparseable cell to NaN matches what every consumer already expects.
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
 
 
@@ -143,15 +171,37 @@ def load_from_cache(ticker: str) -> dict | None:
         return None
     try:
         return _deserialize_data(json.loads(p.read_text()))
-    except Exception:
+    except Exception as exc:
+        # A cache miss must never be fatal, but it must not be *invisible* either:
+        # a systematically unreadable cache (e.g. a breaking pandas change) looks
+        # exactly like a cold cache and silently re-fetches on every single run.
+        warnings.warn(f"Discarding unreadable cache file {p.name}: {exc}", RuntimeWarning)
+        try:
+            p.unlink()          # corrupt entry — drop it so the next run self-heals
+        except OSError:
+            pass
         return None
+
+
+def _prune_cache(ticker: str, keep: Path) -> None:
+    """Delete this ticker's cache files from other dates.
+
+    Entries are keyed {TICKER}_{DATE}.json, so yesterday's file is never read
+    again — without this it would sit on disk forever.
+    """
+    try:
+        for old in CACHE_DIR.glob(f"{ticker}_*.json"):
+            if old != keep:
+                old.unlink()
+    except OSError:
+        pass
 
 
 def save_to_cache(ticker: str, data: dict) -> None:
     try:
-        _cache_path(ticker).write_text(
-            json.dumps(_serialize_data(data), indent=2, default=str)
-        )
+        p = _cache_path(ticker)
+        p.write_text(json.dumps(_serialize_data(data), indent=2, default=str))
+        _prune_cache(ticker, keep=p)
     except Exception:
         pass
 
@@ -160,8 +210,23 @@ def save_to_cache(ticker: str, data: dict) -> None:
 #  DATA FETCHING
 # ═══════════════════════════════════════════════════════════════════════════════
 
+_TICKER_CACHE: dict[str, "yf.Ticker"] = {}
+
+
+def _ticker(symbol: str) -> "yf.Ticker":
+    """Shared yf.Ticker per symbol for this process.
+
+    yfinance memoises .info on the instance, so reusing it means resolve_ticker()
+    and get_financial_data() cost one HTTP round trip between them instead of two.
+    """
+    key = symbol.upper()
+    if key not in _TICKER_CACHE:
+        _TICKER_CACHE[key] = yf.Ticker(key)
+    return _TICKER_CACHE[key]
+
+
 def resolve_ticker(query: str) -> str | None:
-    t = yf.Ticker(query.upper())
+    t = _ticker(query.upper())
     info = t.info
     if info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose"):
         return query.upper()
@@ -204,16 +269,6 @@ def fetch_risk_free_rate() -> float:
     return RF_FALLBACK
 
 
-def _first(df: pd.DataFrame, labels: list[str]) -> float | None:
-    """First row value from the most-recent column."""
-    for label in labels:
-        if label in df.index:
-            val = df.iloc[:, 0].get(label)
-            if val is not None and not (isinstance(val, float) and math.isnan(val)):
-                return float(val)
-    return None
-
-
 def _col_at(df: pd.DataFrame, labels: list[str], year_idx: int = 0) -> float | None:
     """Value at year_idx offset from the most-recent column (0 = most recent)."""
     cols = sorted(df.columns, reverse=True)
@@ -228,8 +283,37 @@ def _col_at(df: pd.DataFrame, labels: list[str], year_idx: int = 0) -> float | N
     return None
 
 
+def _first(df: pd.DataFrame, labels: list[str]) -> float | None:
+    """Row value from the most-recent column.
+
+    Delegates to _col_at so both helpers agree on which column is "most recent".
+    This used to read df.iloc[:, 0], trusting yfinance's column order; whenever
+    that order was ascending it silently returned the *oldest* balance sheet.
+    """
+    return _col_at(df, labels, 0)
+
+
+def _warn_currency_mismatch(data: dict) -> None:
+    """Append a warning when the share price and the financial statements are
+    denominated in different currencies.
+
+    Nothing downstream converts between currencies, so a mismatch means the
+    per-share values from DCF, Comps (P/S, EV/EBITDA) and Asset-Based come out in
+    the reporting currency while the price they are compared against is in the
+    quote currency. The verdict is then wrong by the exchange rate.
+    """
+    quote, filing = data.get("currency"), data.get("financial_currency")
+    if quote and filing and quote != filing:
+        data["warnings"].append(
+            f"Price is quoted in {quote} but financials are reported in {filing}. "
+            f"DCF, Comps (P/S, EV/EBITDA) and Asset-Based values are in {filing} and are "
+            f"NOT converted — comparing them to the {quote} price is off by the exchange "
+            "rate. Treat this valuation as unreliable."
+        )
+
+
 def get_financial_data(ticker: str) -> dict:
-    t    = yf.Ticker(ticker)
+    t    = _ticker(ticker)
     info = t.info
 
     data: dict = {"ticker": ticker, "warnings": []}
@@ -266,6 +350,14 @@ def get_financial_data(ticker: str) -> dict:
 
     data["pct_institutional"] = info.get("heldPercentInstitutions")
     data["pct_insider"]       = info.get("heldPercentInsiders")
+
+    # Quote currency and reporting currency are frequently different for ADRs and
+    # foreign issuers (e.g. SAP quotes in USD but files in EUR). Everything below
+    # mixes the two — a EUR revenue divided by a share count produces a EUR figure
+    # that then gets compared against a USD price — so flag it rather than pretend.
+    data["currency"]           = info.get("currency")
+    data["financial_currency"] = info.get("financialCurrency")
+    _warn_currency_mismatch(data)
 
     try:
         cf = t.cashflow
@@ -311,6 +403,8 @@ def blank_manual_data() -> dict:
         "ticker": "MANUAL",
         "name": "Manual Entry",
         "sector": "default",
+        "currency": None,
+        "financial_currency": None,
         "price": None,
         "shares": None,
         "mktcap": None,
@@ -346,19 +440,31 @@ def blank_manual_data() -> dict:
 #  SHARED HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def safe_cagr(values: list[float], cap: float = 0.30) -> float:
+def safe_cagr_flagged(values: list[float], cap: float = 0.30) -> tuple[float, bool]:
+    """(growth rate, is_fallback).
+
+    ``is_fallback`` is True when there was not enough usable history to derive a
+    rate at all and CAGR_FALLBACK was substituted. Callers surface that as a
+    warning — an assumed 5% must not look like a measured 5%.
+    """
     clean = [v for v in values if v is not None and not math.isnan(v)]
     if len(clean) < 2:
-        return 0.05
+        return CAGR_FALLBACK, True
     start, end, n = clean[0], clean[-1], len(clean) - 1
     if start > 0 and end > 0:
-        return float(np.clip((end / start) ** (1 / n) - 1, -0.20, cap))
+        return float(np.clip((end / start) ** (1 / n) - 1, -0.20, cap)), False
     yoy = [
         (clean[i] - clean[i - 1]) / clean[i - 1]
         for i in range(1, len(clean))
         if clean[i - 1] > 0
     ]
-    return float(np.clip(np.mean(yoy), -0.20, cap)) if yoy else 0.05
+    if not yoy:
+        return CAGR_FALLBACK, True
+    return float(np.clip(np.mean(yoy), -0.20, cap)), False
+
+
+def safe_cagr(values: list[float], cap: float = 0.30) -> float:
+    return safe_cagr_flagged(values, cap)[0]
 
 
 def capm_cost_of_equity(beta: float, rf: float) -> float:
@@ -397,18 +503,52 @@ def _extract_fcf(data: dict) -> tuple[float | None, list[float]]:
     return None, []
 
 
+def growth_path(growth: float, years: int) -> list[float]:
+    """Per-year growth rates, fading linearly from ``growth`` to TERMINAL_GROWTH_RATE.
+
+    A flat rate for the whole horizon followed by an abrupt drop to perpetual growth
+    implies a company growing at (say) 25% in year 10 and 2.5% in year 11, which
+    inflates the terminal value off an unreachable final-year cash flow. Fading the
+    rate across the horizon is the standard treatment and removes the discontinuity:
+    year 1 grows at ``growth``, the final year grows at TERMINAL_GROWTH_RATE.
+    """
+    if years <= 1:
+        return [growth]
+    step = (TERMINAL_GROWTH_RATE - growth) / (years - 1)
+    return [growth + step * i for i in range(years)]
+
+
+def _dcf_components(
+    base_fcf: float, growth: float, disc: float, years: int, net_cash: float, shares: float
+) -> dict:
+    """One pass over the projection, returning every piece the callers need.
+
+    Previously the projection was computed twice — once for the value, once again
+    inline to fill in the assumptions dict — which meant the two could silently
+    disagree if either copy was edited.
+    """
+    pv_fcfs, fcf = 0.0, base_fcf
+    projected: list[float] = []
+    for yr, g in enumerate(growth_path(growth, years), start=1):
+        fcf *= (1 + g)
+        projected.append(fcf)
+        pv_fcfs += fcf / (1 + disc) ** yr
+    terminal    = projected[-1] * (1 + TERMINAL_GROWTH_RATE) / (disc - TERMINAL_GROWTH_RATE)
+    pv_terminal = terminal / (1 + disc) ** years
+    enterprise  = pv_fcfs + pv_terminal
+    return {
+        "value_per_share": (enterprise + net_cash) / shares,
+        "pv_fcfs":         pv_fcfs,
+        "pv_terminal":     pv_terminal,
+        "projected":       projected,
+        "terminal_share":  (pv_terminal / enterprise) if enterprise > 0 else None,
+    }
+
+
 def _dcf_equity_per_share(
     base_fcf: float, growth: float, disc: float, years: int, net_cash: float, shares: float
 ) -> float:
-    pv_fcfs, projected = 0.0, []
-    fcf = base_fcf
-    for yr in range(1, years + 1):
-        fcf *= (1 + growth)
-        projected.append(fcf)
-        pv_fcfs += fcf / (1 + disc) ** yr
-    terminal = projected[-1] * (1 + TERMINAL_GROWTH_RATE) / (disc - TERMINAL_GROWTH_RATE)
-    pv_terminal = terminal / (1 + disc) ** years
-    return (pv_fcfs + pv_terminal + net_cash) / shares
+    return _dcf_components(base_fcf, growth, disc, years, net_cash, shares)["value_per_share"]
 
 
 def dcf_valuation(
@@ -434,8 +574,18 @@ def dcf_valuation(
             f"Most-recent FCF is negative (${base_fcf/1e9:.2f}B) — DCF estimate unreliable"
         )
 
-    growth   = override_growth if override_growth is not None else safe_cagr(fcf_series, cap=0.25)
-    disc     = override_wacc   if override_wacc   is not None else calc_wacc(data, rf)
+    growth_is_fallback = False
+    if override_growth is not None:
+        growth = override_growth
+    else:
+        growth, growth_is_fallback = safe_cagr_flagged(fcf_series, cap=0.25)
+        if growth_is_fallback:
+            result["warnings"].append(
+                f"Not enough FCF history to measure a growth rate — assumed "
+                f"{CAGR_FALLBACK:.0%}. This is a placeholder, not a finding."
+            )
+
+    disc     = override_wacc if override_wacc is not None else calc_wacc(data, rf)
     cost_eq  = capm_cost_of_equity(data["beta"], rf)
     net_cash = data["cash"] - data["total_debt"]
 
@@ -449,38 +599,65 @@ def dcf_valuation(
         result["warnings"].append("WACC ≤ terminal growth rate — DCF undefined")
         return result
 
-    val = _dcf_equity_per_share(base_fcf, growth, disc, years, net_cash, shares)
+    comp = _dcf_components(base_fcf, growth, disc, years, net_cash, shares)
+    val  = comp["value_per_share"]
     result["value"] = val if val > 0 else None
     if val <= 0:
         result["warnings"].append("DCF produced negative equity value — shown as N/A")
 
-    # Store internals for sensitivity table
-    result["_growth"] = growth
-    result["_disc"]   = disc
+    tv_share = comp["terminal_share"]
+    if tv_share is not None and tv_share > TERMINAL_SHARE_WARN:
+        result["warnings"].append(
+            f"{tv_share:.0%} of the DCF value comes from the terminal value — i.e. from "
+            f"cash flows beyond year {years}, not from the projection itself. "
+            "The estimate is really a bet on the perpetual growth and WACC assumptions."
+        )
 
-    pv_fcfs, projected = 0.0, []
-    fcf_tmp = base_fcf
-    for yr in range(1, years + 1):
-        fcf_tmp *= (1 + growth)
-        projected.append(fcf_tmp)
-        pv_fcfs += fcf_tmp / (1 + disc) ** yr
-    terminal    = projected[-1] * (1 + TERMINAL_GROWTH_RATE) / (disc - TERMINAL_GROWTH_RATE)
-    pv_terminal = terminal / (1 + disc) ** years
+    # Raw internals (underscore-prefixed keys are ignored by all display/export-of-assumptions code)
+    result["_growth"]       = growth
+    result["_disc"]         = disc
+    result["_base_fcf"]     = base_fcf
+    result["_cost_equity"]  = cost_eq
+    result["_net_cash"]     = net_cash
+    result["_pv_fcfs"]      = comp["pv_fcfs"]
+    result["_pv_terminal"]  = comp["pv_terminal"]
+    result["_terminal_share"] = tv_share
+    result["_years"]        = years
+    result["_growth_fallback"] = growth_is_fallback
+    result["_growth_override"] = override_growth is not None
+    result["_wacc_override"]   = override_wacc is not None
 
+    path = growth_path(growth, years)
     result["assumptions"] = {
         "Base FCF":              f"${base_fcf/1e9:.2f}B",
-        "FCF growth rate":       f"{growth:.1%}" + (" [override]" if override_growth is not None else ""),
+        "FCF growth rate":       f"{growth:.1%}" + (" [override]" if override_growth is not None else "")
+                                                 + (" [assumed]" if growth_is_fallback else ""),
+        "Growth path":           f"{path[0]:.1%} yr1 → {path[-1]:.1%} yr{years} (linear fade)",
         "WACC":                  f"{disc:.2%}" + (" [override]" if override_wacc is not None else ""),
         "Cost of equity (CAPM)": f"{cost_eq:.2%}",
         "Risk-free rate":        f"{rf:.2%}",
         "Beta":                  f"{data['beta']:.2f}",
         "Terminal growth":       f"{TERMINAL_GROWTH_RATE:.1%}",
         "Projection years":      str(years),
-        "PV of FCFs":            f"${pv_fcfs/1e9:.2f}B",
-        "PV of terminal value":  f"${pv_terminal/1e9:.2f}B",
+        "PV of FCFs":            f"${comp['pv_fcfs']/1e9:.2f}B",
+        "PV of terminal value":  f"${comp['pv_terminal']/1e9:.2f}B"
+                                 + (f" ({tv_share:.0%} of value)" if tv_share is not None else ""),
         "Net cash adj.":         f"${net_cash/1e9:.2f}B",
     }
     return result
+
+
+def _sensitivity_axis(base: float, offsets: list[float], floor: float) -> list[float]:
+    """Five distinct axis values around ``base``, shifted (not clipped) to respect ``floor``.
+
+    Clamping each value independently silently collapses the axis: a company with a
+    −3.9% FCF CAGR and a 1% floor mapped all five growth offsets onto 1%, printing a
+    5×5 grid of five identical rows — precisely when a declining-cash-flow business
+    most needs its sensitivity examined. Shifting the whole window keeps the spacing.
+    """
+    lowest = base + offsets[0]
+    shift  = max(0.0, floor - lowest)
+    return [base + o + shift for o in offsets]
 
 
 def dcf_sensitivity(data: dict, base_growth: float, base_disc: float, years: int) -> pd.DataFrame:
@@ -493,8 +670,8 @@ def dcf_sensitivity(data: dict, base_growth: float, base_disc: float, years: int
     net_cash = data["cash"] - data["total_debt"]
     g_offsets = [-0.04, -0.02, 0.0, +0.02, +0.04]
     w_offsets = [-0.02, -0.01, 0.0, +0.01, +0.02]
-    growths = [max(0.01, base_growth + g) for g in g_offsets]
-    waccs   = [max(TERMINAL_GROWTH_RATE + 0.01, base_disc + w) for w in w_offsets]
+    growths = _sensitivity_axis(base_growth, g_offsets, floor=-0.20)
+    waccs   = _sensitivity_axis(base_disc,   w_offsets, floor=TERMINAL_GROWTH_RATE + 0.01)
 
     rows = []
     for g in growths:
@@ -552,11 +729,29 @@ def comps_valuation(data: dict) -> dict:
         result["warnings"].append("No metrics available for Comps")
         return result
 
-    result["value"] = float(np.mean(list(implied.values())))
+    # Collapse the five multiples into the four *independent* things they measure,
+    # then take the median across those. Two reasons this beats a flat mean of all
+    # five: trailing and forward P/E are the same earnings story told twice, so a
+    # plain mean gives earnings 2 of 5 votes; and a median is not dragged by one
+    # extreme multiple (typically P/S on a low-margin company).
+    buckets = {
+        "Earnings": [implied[k] for k in ("P/E (trailing)", "P/E (forward)") if k in implied],
+        "EBITDA":   [implied[k] for k in ("EV/EBITDA",) if k in implied],
+        "Sales":    [implied[k] for k in ("P/S",) if k in implied],
+        "Book":     [implied[k] for k in ("P/B",) if k in implied],
+    }
+    bucket_vals = {k: float(np.mean(v)) for k, v in buckets.items() if v}
+
+    result["value"] = float(np.median(list(bucket_vals.values())))
     result["component_values"] = implied
+    result["_bucket_values"] = bucket_vals
+    result["_medians"] = dict(medians)
+    result["_custom_medians"] = data.get("custom_medians") is not None
     result["assumptions"] = {
         "Sector": sector,
         "Source": "Custom multiples" if data.get("custom_medians") else "Hardcoded sector median multiples",
+        "Combination": "median across "
+                       + ", ".join(bucket_vals) + " (trailing/forward P/E averaged first)",
         **{f"Median {k}": f"{v:.1f}×" for k, v in medians.items()},
         **{f"Implied via {k}": f"${v:.2f}" for k, v in implied.items()},
     }
@@ -601,6 +796,12 @@ def asset_based_valuation(data: dict) -> dict:
         result["warnings"].append("Intangibles/goodwill breakdown unavailable; tangible BV = book BV")
 
     result["value"] = (bvps + tbvps) / 2
+    result["_book_equity"]     = book_equity
+    result["_tangible_equity"] = tangible_equity if tangible_equity is not None else book_equity
+    result["_bvps"]            = bvps
+    result["_tbvps"]           = tbvps
+    result["_total_assets"]    = total_assets
+    result["_total_liabs"]     = total_liabs
     result["assumptions"] = {
         "Book equity":            f"${book_equity/1e9:.2f}B",
         "Book value / share":     f"${bvps:.2f}",
@@ -650,6 +851,11 @@ def ddm_valuation(data: dict, rf: float) -> dict:
     D0 = data["div_rate"]
     D1 = D0 * (1 + div_growth)
     result["value"] = D1 / (r - div_growth)
+    result["_d0"] = D0
+    result["_d1"] = D1
+    result["_g"]  = div_growth
+    result["_r"]  = r
+    result["_g_manual"] = data.get("manual_div_growth") is not None
     result["assumptions"] = {
         "Trailing annual dividend (D0)": f"${D0:.4f}",
         "Expected dividend D1":          f"${D1:.4f}",
@@ -772,7 +978,65 @@ def _piotroski(data: dict) -> dict | None:
         f = at0 > at1; score += f
         signals["F9 Asset turnover ↑"] = f"{tick(f)} ({at1:.2f}x → {at0:.2f}x)"
 
-    return {"score": score, "max": 9, "signals": signals}
+    # Score against the signals that could actually be computed, not a hardcoded 9.
+    # Reporting "6/9" when three inputs were missing scores unmeasurable signals as
+    # failures, making sparse data look like a financially weak company.
+    return {
+        "score":    score,
+        "max":      len(signals),
+        "possible": 9,
+        "missing":  9 - len(signals),
+        "signals":  signals,
+    }
+
+
+def piotroski_label(p: dict) -> str:
+    """strong / neutral / weak, judged on the fraction passed so a partially
+    computable score is graded on the same scale as a complete one."""
+    if not p or not p.get("max"):
+        return "n/a"
+    ratio = p["score"] / p["max"]
+    return "strong" if ratio >= 7 / 9 else ("neutral" if ratio >= 5 / 9 else "weak")
+
+
+def confidence_label(result: dict, data: dict) -> str:
+    """HIGH / MED / LOW data-quality grade for one method's result.
+
+    Lives here rather than in a front end because it was previously duplicated
+    verbatim in valuation.py and app.py, where the two copies could drift.
+    Returns a bare label; each front end applies its own colouring.
+    """
+    if result["value"] is None:
+        return "—"
+    if data.get("ticker") == "MANUAL":
+        return "MANUAL INPUT"
+
+    m = result["method"]
+    if m == "DCF":
+        cf = data.get("cashflow_df")
+        if cf is None:
+            return "LOW"
+        for label in ("Free Cash Flow", "Operating Cash Flow"):
+            if label in cf.index:
+                pos = sum(1 for v in cf.loc[label].dropna() if float(v) > 0)
+                return "HIGH" if pos >= 4 else ("MED" if pos >= 2 else "LOW")
+        return "LOW"
+    if m == "Comps":
+        n = len(result.get("component_values", {}))
+        return "HIGH" if n >= 4 else ("MED" if n >= 2 else "LOW")
+    if m == "Asset-Based":
+        return "MED" if data.get("balance_sheet_df") is not None else "LOW"
+    if m == "DDM":
+        divs = data.get("dividends")
+        if divs is not None and len(divs) >= 20:
+            return "HIGH"
+        if divs is not None and len(divs) >= 8:
+            return "MED"
+        return "LOW"
+    if m == "Analyst":
+        c = data.get("analyst_count", 0)
+        return "HIGH" if c >= 10 else ("MED" if c >= 4 else "LOW")
+    return "MED"
 
 
 def compute_quality_metrics(data: dict, w_rate: float) -> dict:
@@ -845,6 +1109,117 @@ def weighted_avg(results: list[dict], weights: dict[str, float]) -> float | None
     return sum(weights.get(m, 1.0) * v for m, v in valid) / total_w
 
 
+def _split_outliers(valid: list[tuple[str, float]]) -> tuple[list, list]:
+    """Partition (method, value) pairs into (kept, excluded).
+
+    A method is excluded when its estimate sits more than OUTLIER_RATIO× away from
+    the median of the others — the signature of a method that does not apply to this
+    kind of company (book value on an asset-light firm, a Gordon-model value built on
+    a token dividend) rather than a genuine difference of opinion. Symmetric: a
+    runaway DCF or an outlandish analyst target goes on the same rule.
+
+    Removal is *iterative*, worst offender first, because a single pass against the
+    median of all values fails exactly when it matters most. Apple's five methods
+    span $5 to $319; two near-zero estimates drag the median down onto the DCF, so a
+    one-pass filter flags four of five as outliers and has to give up entirely.
+    Dropping one at a time and re-taking the median converges on the real cluster.
+
+    At most half the methods can ever be excluded, which bounds how much of the
+    picture this is allowed to discard.
+    """
+    if len(valid) < MIN_METHODS_FOR_OUTLIERS:
+        return list(valid), []
+
+    kept: list[tuple[str, float]] = list(valid)
+    excluded: list[tuple[str, float]] = []
+    max_excludable = len(valid) // 2
+
+    def distance(v: float, med: float) -> float:
+        """Multiplicative distance from the median, direction-agnostic."""
+        if v <= 0 or med <= 0:
+            return math.inf
+        return max(v / med, med / v)
+
+    while len(excluded) < max_excludable:
+        med = float(np.median([v for _, v in kept]))
+        if med <= 0:
+            break
+        worst = max(range(len(kept)), key=lambda i: distance(kept[i][1], med))
+        if distance(kept[worst][1], med) <= OUTLIER_RATIO:
+            break
+        excluded.append(kept.pop(worst))
+
+    return kept, excluded
+
+
+def summarize(
+    results: list[dict],
+    price: float | None = None,
+    weights: dict[str, float] | None = None,
+) -> dict:
+    """Aggregate method results into the headline estimate, band and verdict.
+
+    Single source of truth for all three front ends and the CSV log, so the number
+    on screen and the number in the log can never drift apart.
+
+    The central estimate is the *weighted* average of the methods that survive the
+    outlier filter. Two consequences worth knowing:
+
+    - custom weights (CLI ``--weights``, GUI sliders) now move the verdict, which
+      previously ignored them because the band was built on the simple average;
+    - the band widens when the surviving methods disagree, so a wide spread reports
+      as honest uncertainty instead of false precision at a fixed ±15%.
+    """
+    weights = weights or DEFAULT_WEIGHTS
+    valid = [(r["method"], r["value"]) for r in results if r["value"] and r["value"] > 0]
+
+    out: dict = {
+        "methods_used":     len(valid),
+        "simple_average":   None,
+        "weighted_average": None,
+        "center":           None,
+        "band_pct":         FAIR_VALUE_BAND,
+        "low":              None,
+        "high":             None,
+        "verdict":          "",
+        "kept":             [],
+        "excluded":         [],
+    }
+    if not valid:
+        return out
+
+    kept, excluded = _split_outliers(valid)
+    out["kept"]     = [m for m, _ in kept]
+    out["excluded"] = [{"method": m, "value": v} for m, v in excluded]
+
+    # Reported for continuity with earlier versions; the verdict no longer uses it.
+    out["simple_average"] = float(np.mean([v for _, v in valid]))
+
+    kept_results = [r for r in results if r["method"] in {m for m, _ in kept}]
+    center = weighted_avg(kept_results, weights)
+    if center is None or center <= 0:
+        center = float(np.mean([v for _, v in kept]))
+    out["weighted_average"] = weighted_avg(results, weights)
+    out["center"] = center
+
+    kept_vals = [v for _, v in kept]
+    med = float(np.median(kept_vals))
+    rel_spread = (max(kept_vals) - min(kept_vals)) / med if med > 0 else 0.0
+    band = float(np.clip(rel_spread / 2, FAIR_VALUE_BAND, FAIR_VALUE_BAND_MAX))
+    out["band_pct"] = band
+    out["low"]      = center * (1 - band)
+    out["high"]     = center * (1 + band)
+
+    if price and price > 0:
+        if price < out["low"]:
+            out["verdict"] = "UNDERVALUED"
+        elif price > out["high"]:
+            out["verdict"] = "OVERVALUED"
+        else:
+            out["verdict"] = "FAIRLY VALUED"
+    return out
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  EXPORT
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -877,15 +1252,219 @@ def export_csv(batch: list[dict]) -> str:
     writer = csv.writer(buf)
     methods = ["DCF", "Comps", "Asset-Based", "DDM", "Analyst"]
     writer.writerow(["Ticker", "Name", "Price", "Sector"] + methods + ["SimpleAverage"])
+    def _cell(v) -> str:
+        # `if v` would blank out a legitimate 0.0 result as though it were missing.
+        if v is None or (isinstance(v, float) and math.isnan(v)):
+            return ""
+        return f"{v:.4f}"
+
     for item in batch:
         d = item["data"]
         row: list = [d["ticker"], d["name"], d["price"], d["sector"]]
         vals = []
         for m in methods:
             v = next((r["value"] for r in item["results"] if r["method"] == m), None)
-            row.append(f"{v:.4f}" if v else "")
-            if v:
+            row.append(_cell(v))
+            if v is not None and not (isinstance(v, float) and math.isnan(v)):
                 vals.append(v)
         row.append(f"{np.mean(vals):.4f}" if vals else "")
         writer.writerow(row)
     return buf.getvalue()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  APPEND-ONLY EXPORT LOG
+# ═══════════════════════════════════════════════════════════════════════════════
+# A single CSV file that accumulates one row per export across sessions. Every
+# input, method output, assumption, and quality metric is flattened into a fixed,
+# wide column schema so the file opens cleanly in a spreadsheet and stays stable
+# as it grows. Used by all three front ends (CLI --log, GUI button, TUI Ctrl+E).
+
+LOG_FILENAME     = "valuations_log.csv"
+LOG_ENV_VAR      = "STOCK_VALUE_LOG"
+
+
+def default_log_path() -> Path:
+    """Resolve where the shared append-log lives.
+
+    Precedence: the STOCK_VALUE_LOG env var (a full file path), otherwise
+    ``valuations_log.csv`` in the current working directory.
+    """
+    env = os.environ.get(LOG_ENV_VAR)
+    if env:
+        return Path(env).expanduser()
+    return Path.cwd() / LOG_FILENAME
+
+
+def _num(x, nd: int = 4):
+    """Round a number for CSV output; pass through bools/strings; None → ''."""
+    if x is None:
+        return ""
+    if isinstance(x, bool):
+        return x
+    if isinstance(x, (int, float)):
+        if isinstance(x, float) and math.isnan(x):
+            return ""
+        return round(float(x), nd)
+    return x
+
+
+def build_export_record(
+    data: dict, results: list[dict], rf: float,
+    weights: dict[str, float] | None = None,
+) -> dict:
+    """Flatten one company's inputs + all five methods + assumptions + quality
+    metrics into a single ordered dict (one CSV row). All numeric values are raw
+    numbers, not formatted strings."""
+    weights = weights or DEFAULT_WEIGHTS
+
+    def by(method: str) -> dict:
+        return next((r for r in results if r["method"] == method), {}) or {}
+
+    dcf, comps  = by("DCF"), by("Comps")
+    asset, ddm  = by("Asset-Based"), by("DDM")
+    analyst     = by("Analyst")
+
+    # Aggregates + verdict come from the same summarize() the front ends render, so
+    # a logged row can never disagree with what was displayed when it was written.
+    price = data.get("price")
+    s     = summarize(results, price=price, weights=weights)
+
+    # Quality metrics (discount rate = DCF's WACC when available, else recomputed)
+    w_rate = dcf.get("_disc") or calc_wacc(data, rf)
+    qm     = compute_quality_metrics(data, w_rate)
+    piotro = qm.get("piotroski") or {}
+
+    comp_vals = comps.get("component_values", {}) or {}
+    medians   = comps.get("_medians", {}) or {}
+
+    all_warn = data.get("warnings", []) + [w for r in results for w in r.get("warnings", [])]
+    seen: set = set()
+    warnings = "; ".join(w for w in all_warn if not (w in seen or seen.add(w)))
+
+    return {
+        # ── identity / market ──────────────────────────────────────────────
+        "timestamp":                    datetime.now().isoformat(timespec="seconds"),
+        "ticker":                       data.get("ticker", ""),
+        "name":                         data.get("name", ""),
+        "sector":                       data.get("sector", ""),
+        "price":                        _num(price, 4),
+        "shares":                       _num(data.get("shares"), 0),
+        "beta":                         _num(data.get("beta"), 4),
+        "risk_free_rate":               _num(rf, 6),
+        # ── method fair values ─────────────────────────────────────────────
+        "dcf_value":                    _num(dcf.get("value"), 4),
+        "comps_value":                  _num(comps.get("value"), 4),
+        "asset_based_value":            _num(asset.get("value"), 4),
+        "ddm_value":                    _num(ddm.get("value"), 4),
+        "analyst_value":                _num(analyst.get("value"), 4),
+        # ── aggregates / verdict ───────────────────────────────────────────
+        "methods_used":                 s["methods_used"],
+        "simple_average":               _num(s["simple_average"], 4),
+        "weighted_average":             _num(s["weighted_average"], 4),
+        "fair_value_center":            _num(s["center"], 4),
+        "fair_value_band_pct":          _num(s["band_pct"], 6),
+        "fair_value_low":               _num(s["low"], 4),
+        "fair_value_high":              _num(s["high"], 4),
+        "methods_in_estimate":          "; ".join(s["kept"]),
+        "methods_excluded":             "; ".join(e["method"] for e in s["excluded"]),
+        "verdict":                      s["verdict"],
+        # ── DCF assumptions ────────────────────────────────────────────────
+        "dcf_base_fcf":                 _num(dcf.get("_base_fcf"), 2),
+        "dcf_growth_used":              _num(dcf.get("_growth"), 6),
+        "dcf_wacc_used":                _num(dcf.get("_disc"), 6),
+        "dcf_cost_of_equity":           _num(dcf.get("_cost_equity"), 6),
+        "dcf_terminal_growth":          _num(TERMINAL_GROWTH_RATE if dcf.get("value") is not None else None, 6),
+        "dcf_projection_years":         _num(dcf.get("_years"), 0),
+        "dcf_pv_fcfs":                  _num(dcf.get("_pv_fcfs"), 2),
+        "dcf_pv_terminal":              _num(dcf.get("_pv_terminal"), 2),
+        "dcf_terminal_share":           _num(dcf.get("_terminal_share"), 4),
+        "dcf_growth_is_fallback":       dcf.get("_growth_fallback", ""),
+        "dcf_net_cash":                 _num(dcf.get("_net_cash"), 2),
+        "dcf_growth_overridden":        dcf.get("_growth_override", ""),
+        "dcf_wacc_overridden":          dcf.get("_wacc_override", ""),
+        # ── Comps assumptions ──────────────────────────────────────────────
+        "comps_custom_multiples":       comps.get("_custom_medians", ""),
+        "comps_median_pe":              _num(medians.get("pe"), 3),
+        "comps_median_fpe":             _num(medians.get("fpe"), 3),
+        "comps_median_ev_ebitda":       _num(medians.get("ev_ebitda"), 3),
+        "comps_median_ps":              _num(medians.get("ps"), 3),
+        "comps_median_pb":              _num(medians.get("pb"), 3),
+        "comps_implied_pe_trailing":    _num(comp_vals.get("P/E (trailing)"), 4),
+        "comps_implied_pe_forward":     _num(comp_vals.get("P/E (forward)"), 4),
+        "comps_implied_ev_ebitda":      _num(comp_vals.get("EV/EBITDA"), 4),
+        "comps_implied_ps":             _num(comp_vals.get("P/S"), 4),
+        "comps_implied_pb":             _num(comp_vals.get("P/B"), 4),
+        # ── Asset-Based assumptions ────────────────────────────────────────
+        "asset_book_equity":            _num(asset.get("_book_equity"), 2),
+        "asset_book_value_per_share":   _num(asset.get("_bvps"), 4),
+        "asset_tangible_equity":        _num(asset.get("_tangible_equity"), 2),
+        "asset_tangible_bv_per_share":  _num(asset.get("_tbvps"), 4),
+        "asset_total_assets":           _num(asset.get("_total_assets"), 2),
+        "asset_total_liabilities":      _num(asset.get("_total_liabs"), 2),
+        # ── DDM assumptions ────────────────────────────────────────────────
+        "ddm_d0":                       _num(ddm.get("_d0"), 6),
+        "ddm_d1":                       _num(ddm.get("_d1"), 6),
+        "ddm_growth_g":                 _num(ddm.get("_g"), 6),
+        "ddm_required_return":          _num(ddm.get("_r"), 6),
+        "ddm_growth_manual":            ddm.get("_g_manual", ""),
+        # ── Analyst assumptions ────────────────────────────────────────────
+        "analyst_mean":                 _num(data.get("analyst_mean"), 4),
+        "analyst_count":                _num(data.get("analyst_count"), 0),
+        "analyst_high":                 _num(data.get("analyst_high"), 4),
+        "analyst_low":                  _num(data.get("analyst_low"), 4),
+        "analyst_rating":               _num(data.get("analyst_rating"), 3),
+        # ── Quality metrics ────────────────────────────────────────────────
+        "quality_roic":                 _num(qm.get("roic"), 6),
+        "quality_roic_wacc_spread":     _num(qm.get("roic_spread"), 6),
+        "quality_gross_margin_latest":  _num(qm.get("gross_margin_latest"), 6),
+        "quality_gross_margin_trend":   _num(qm.get("gross_margin_trend"), 6),
+        "quality_piotroski_score":      _num(piotro.get("score"), 0),
+        "quality_piotroski_max":        _num(piotro.get("max"), 0),
+        "quality_pct_institutional":    _num(qm.get("pct_institutional"), 6),
+        "quality_pct_insider":          _num(qm.get("pct_insider"), 6),
+        # ── warnings ───────────────────────────────────────────────────────
+        "warnings":                     warnings,
+    }
+
+
+def append_export_csv(
+    batch: list[dict], rf: float,
+    path: str | Path | None = None,
+    weights: dict[str, float] | None = None,
+) -> Path:
+    """Append one row per item to the shared log CSV, creating it (with a header)
+    if it doesn't exist yet. ``batch`` items are ``{"data", "results"}`` dicts —
+    the same shape produced by ``run_ticker`` / ``run_all_methods`` callers.
+    Returns the resolved path written to."""
+    target = Path(path).expanduser() if path else default_log_path()
+    records = [build_export_record(item["data"], item["results"], rf, weights) for item in batch]
+    if not records:
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_header = None
+    if target.exists() and target.stat().st_size > 0:
+        with open(target, newline="", encoding="utf-8") as f:
+            existing_header = next(csv.reader(f), None)
+
+    # Align to the file's existing header when appending, so columns never
+    # shift even if the schema changes in a later version; write a fresh header
+    # (from the record's own key order) for a brand-new file.
+    fieldnames = existing_header or list(records[0].keys())
+    if existing_header is not None:
+        dropped = [k for k in records[0] if k not in existing_header]
+        if dropped:
+            warnings.warn(
+                f"{target.name} was created by an older version and has no column for: "
+                f"{', '.join(dropped)}. Those values are omitted to keep existing rows "
+                "aligned — start a new log file to capture them.",
+                RuntimeWarning,
+            )
+    with open(target, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        if existing_header is None:
+            writer.writeheader()
+        writer.writerows(records)
+    return target

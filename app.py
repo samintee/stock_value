@@ -50,41 +50,6 @@ def cached_financial_data(ticker: str) -> dict:
 #  DISPLAY HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def confidence_label(result: dict, data: dict) -> str:
-    if result["value"] is None:
-        return "—"
-    m = result["method"]
-    if m == "DCF":
-        cf = data.get("cashflow_df")
-        if cf is None:
-            return "LOW"
-        for label in ("Free Cash Flow", "Operating Cash Flow"):
-            if label in cf.index:
-                pos = sum(1 for v in cf.loc[label].dropna() if float(v) > 0)
-                if pos >= 4: return "HIGH"
-                if pos >= 2: return "MED"
-                return "LOW"
-        return "LOW"
-    if m == "Comps":
-        n = len(result.get("component_values", {}))
-        if n >= 4: return "HIGH"
-        if n >= 2: return "MED"
-        return "LOW"
-    if m == "Asset-Based":
-        return "MED" if data.get("balance_sheet_df") is not None else "LOW"
-    if m == "DDM":
-        divs = data.get("dividends")
-        if divs is not None and len(divs) >= 20: return "HIGH"
-        if divs is not None and len(divs) >= 8:  return "MED"
-        return "LOW"
-    if m == "Analyst":
-        c = data.get("analyst_count", 0)
-        if c >= 10: return "HIGH"
-        if c >= 4:  return "MED"
-        return "LOW"
-    return "MED"
-
-
 def pct_color(pct: float) -> str:
     if pct > 5:  return "#1a7f37"   # green
     if pct < -5: return "#cf222e"   # red
@@ -100,7 +65,6 @@ def render_results(
     years: int, show_sensitivity: bool = True, show_quality: bool = True,
 ) -> None:
     price = data.get("price")
-    is_manual = data.get("ticker") == "MANUAL"
 
     # ── Header ───────────────────────────────────────────────────────────────
     cols = st.columns([3, 1, 1, 1])
@@ -108,6 +72,14 @@ def render_results(
     cols[1].metric("Price", f"${price:,.2f}" if price else "—")
     cols[2].metric("Sector", data.get("sector", "—"))
     cols[3].metric("Risk-free rate", f"{rf:.2%}")
+
+    if data.get("currency") and data.get("financial_currency") \
+            and data["currency"] != data["financial_currency"]:
+        st.error(
+            f"**Currency mismatch** — price is in {data['currency']} but financials are "
+            f"reported in {data['financial_currency']}. Values are not converted, so the "
+            "comparison below is off by the exchange rate."
+        )
 
     # ── Results table ────────────────────────────────────────────────────────
     rows = []
@@ -120,7 +92,7 @@ def render_results(
                 "Confidence": "—", "vs. Market": np.nan, "Notes": note,
             })
             continue
-        conf = "MANUAL INPUT" if is_manual else confidence_label(r, data)
+        conf = core.confidence_label(r, data)
         pct = (val - price) / price * 100 if price else np.nan
         items = [(k, v) for k, v in r["assumptions"].items()
                  if k not in ("Source", "Sector", "Projection years")]
@@ -152,9 +124,13 @@ def render_results(
 
     chart_df = df.dropna(subset=["Fair Value"])[["Method", "Fair Value"]].set_index("Method")
     if not chart_df.empty:
+        if price:
+            # Draw the market price as an actual series so the caption isn't lying —
+            # it previously promised a "dashed reference" line that was never rendered.
+            chart_df = chart_df.assign(**{"Market price": price})
         st.bar_chart(chart_df)
         if price:
-            st.caption(f"Dashed reference — current market price: **${price:,.2f}**")
+            st.caption(f"Current market price: **${price:,.2f}** (second series)")
 
     # ── DCF sensitivity ──────────────────────────────────────────────────────
     if show_sensitivity:
@@ -212,9 +188,10 @@ def render_results(
                 st.write(f"**Gross margin:** {gm:.1%}  ({sym} {trend:+.1%} trend)")
             if "piotroski" in metrics:
                 p = metrics["piotroski"]
-                s = p["score"]
-                label = "strong" if s >= 7 else ("neutral" if s >= 5 else "weak")
-                st.write(f"**Piotroski F-Score:** {s}/9 ({label})")
+                note = (f" — {p['missing']} of 9 signal(s) not computable from the "
+                        "available statements") if p["missing"] else ""
+                st.write(f"**Piotroski F-Score:** {p['score']}/{p['max']} "
+                         f"({core.piotroski_label(p)}){note}")
                 sig_df = pd.DataFrame(p["signals"].items(), columns=["Signal", "Result"])
                 st.dataframe(sig_df, use_container_width=True, hide_index=True)
             if "pct_institutional" in metrics:
@@ -223,26 +200,39 @@ def render_results(
                 st.write(f"**Insider ownership:** {metrics['pct_insider']:.1%}")
 
     # ── Summary & verdict ────────────────────────────────────────────────────
-    valid = [r["value"] for r in results if r["value"] and r["value"] > 0]
-    if valid:
-        simple_avg = float(np.mean(valid))
-        w_avg = core.weighted_avg(results, weights)
-        low  = simple_avg * (1 - core.FAIR_VALUE_BAND)
-        high = simple_avg * (1 + core.FAIR_VALUE_BAND)
+    s = core.summarize(results, price=price, weights=weights)
+    if s["methods_used"]:
+        low, high = s["low"], s["high"]
 
         st.subheader("Summary")
         m = st.columns(4)
-        m[0].metric("Methods used", str(len(valid)))
-        m[1].metric("Simple average", f"${simple_avg:,.2f}")
-        m[2].metric("Weighted average", f"${w_avg:,.2f}" if w_avg is not None else "—")
-        m[3].metric(f"Fair value range (±{core.FAIR_VALUE_BAND:.0%})", f"${low:,.2f} – ${high:,.2f}")
+        m[0].metric("Methods used", str(s["methods_used"]))
+        m[1].metric("Fair value estimate", f"${s['center']:,.2f}",
+                    help="Weighted average of the methods that survived the outlier "
+                         "filter. This is what the verdict is measured against.")
+        m[2].metric("Simple average", f"${s['simple_average']:,.2f}",
+                    help="Unweighted mean of every method, including any excluded as "
+                         "outliers. Shown for reference; not used for the verdict.")
+        m[3].metric(f"Fair value range (±{s['band_pct']:.0%})", f"${low:,.2f} – ${high:,.2f}")
+
+        if s["excluded"]:
+            dropped = ", ".join(f"**{e['method']}** (${e['value']:,.2f})" for e in s["excluded"])
+            st.caption(
+                f"Excluded from the estimate as structurally inapplicable to this company: "
+                f"{dropped}. They sit more than {core.OUTLIER_RATIO:g}× away from the median "
+                "of the other methods. Their values are still shown in the table above."
+            )
+        if s["band_pct"] > core.FAIR_VALUE_BAND + 1e-9:
+            st.caption(f"Band widened from ±{core.FAIR_VALUE_BAND:.0%} to "
+                       f"±{s['band_pct']:.0%} because the remaining methods disagree — "
+                       "the verdict below is correspondingly weak.")
 
         if price:
-            if price < low:
+            if s["verdict"] == "UNDERVALUED":
                 margin = (low / price - 1) * 100
                 st.success(f"**UNDERVALUED** — price (${price:,.2f}) is {margin:.1f}% below "
                             f"the fair value floor (${low:,.2f}).")
-            elif price > high:
+            elif s["verdict"] == "OVERVALUED":
                 premium = (price / high - 1) * 100
                 st.error(f"**OVERVALUED** — price (${price:,.2f}) is {premium:.1f}% above "
                          f"the fair value ceiling (${high:,.2f}).")
@@ -269,28 +259,38 @@ def render_batch_table(batch: list[dict]) -> None:
         d, res = item["data"], item["results"]
         price = d.get("price") or 0
         row: dict = {"Ticker": d["ticker"], "Price": price}
-        vals = []
         for m in methods:
             r = next((r for r in res if r["method"] == m), None)
-            v = r["value"] if r and r["value"] and r["value"] > 0 else np.nan
-            row[m] = v
-            if pd.notna(v):
-                vals.append(v)
-        avg = float(np.mean(vals)) if vals else np.nan
-        row["Avg"] = avg
-        if pd.notna(avg) and price:
-            low, high = avg * (1 - core.FAIR_VALUE_BAND), avg * (1 + core.FAIR_VALUE_BAND)
-            if   price < low:  row["Verdict"] = "UNDER"
-            elif price > high: row["Verdict"] = "OVER"
-            else:               row["Verdict"] = "FAIR"
-        else:
-            row["Verdict"] = "—"
+            row[m] = r["value"] if r and r["value"] and r["value"] > 0 else np.nan
+        s = core.summarize(res, price=price)
+        row["Estimate"] = s["center"] if s["center"] else np.nan
+        row["Verdict"] = {"UNDERVALUED": "UNDER", "OVERVALUED": "OVER",
+                          "FAIRLY VALUED": "FAIR"}.get(s["verdict"], "—")
         rows.append(row)
 
     df = pd.DataFrame(rows)
-    fmt = {c: (lambda v: f"${v:,.2f}" if pd.notna(v) else "—") for c in ["Price", *methods, "Avg"]}
+    fmt = {c: (lambda v: f"${v:,.2f}" if pd.notna(v) else "—") for c in ["Price", *methods, "Estimate"]}
     st.subheader("Batch Comparison")
     st.dataframe(df.style.format(fmt), use_container_width=True, hide_index=True)
+    st.caption("**Estimate** is the weighted average of the methods that survived the "
+               "outlier filter, which is what **Verdict** is measured against.")
+
+
+def render_log_export(batch: list[dict], rf: float, weights: dict[str, float], key: str) -> None:
+    """Append-to-CSV control: a path input + button that adds one row per company
+    in `batch` to the shared, growing log file (see core.append_export_csv)."""
+    st.markdown("**Append to running log** — adds one row per company to a single CSV that grows over time.")
+    c1, c2 = st.columns([3, 1])
+    path = c1.text_input("Log file path", value=str(core.default_log_path()),
+                         key=f"logpath_{key}",
+                         help="A single CSV that accumulates a new line every time you export. "
+                              "Override the default with the STOCK_VALUE_LOG env var.")
+    if c2.button("➕ Append to log", key=f"logbtn_{key}", use_container_width=True):
+        try:
+            target = core.append_export_csv(batch, rf, path=path or None, weights=weights)
+            st.success(f"Appended {len(batch)} row(s) to `{target}`.")
+        except Exception as exc:
+            st.error(f"Could not write log: {exc}")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -392,6 +392,7 @@ if mode == "Fetch from internet":
                                     file_name="valuation.json", mime="application/json")
                 d2.download_button("Download CSV", core.export_csv(batch),
                                     file_name="valuation.csv", mime="text/csv")
+                render_log_export(batch, rf, weights, key="fetch")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -538,3 +539,4 @@ else:
                             file_name="valuation.json", mime="application/json")
         d2.download_button("Download CSV", core.export_csv(batch),
                             file_name="valuation.csv", mime="text/csv")
+        render_log_export(batch, rf, weights, key="manual")

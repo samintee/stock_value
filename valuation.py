@@ -8,8 +8,6 @@ import argparse
 import math
 import sys
 
-import numpy as np
-import pandas as pd
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
@@ -21,6 +19,7 @@ from core import (
     FAIR_VALUE_BAND,
     DCF_YEARS,
     analyst_valuation,
+    append_export_csv,
     asset_based_valuation,
     calc_wacc,
     comps_valuation,
@@ -35,7 +34,6 @@ from core import (
     load_from_cache,
     resolve_ticker,
     save_to_cache,
-    weighted_avg,
 )
 
 console = Console()
@@ -80,6 +78,10 @@ environment variables:
                    help="Method weights as dcf,comps,asset,ddm,analyst e.g. 0.4,0.3,0.1,0.1,0.1")
     p.add_argument("--json", action="store_true", help="Print results as JSON and exit")
     p.add_argument("--csv",  action="store_true", help="Print results as CSV and exit")
+    p.add_argument("--log", action="store_true",
+                   help="Append one row per ticker to a single growing CSV log (see --log-path)")
+    p.add_argument("--log-path", metavar="PATH", dest="log_path", default=None,
+                   help="Path for the --log file (default: ./valuations_log.csv or $STOCK_VALUE_LOG)")
     p.add_argument("--no-cache", action="store_true", dest="no_cache",
                    help="Bypass local data cache")
     p.add_argument("--no-sensitivity", action="store_true", dest="no_sensitivity",
@@ -114,39 +116,16 @@ def _pct_color(pct: float) -> str:
     return "yellow"
 
 
+_CONF_COLOR = {"HIGH": "green", "MED": "yellow", "LOW": "red", "MANUAL INPUT": "cyan"}
+
+
 def _confidence(result: dict, data: dict) -> str:
-    if result["value"] is None:
+    """Rich-markup wrapper around core.confidence_label (the grading itself is
+    shared with the GUI so the two can't disagree)."""
+    label = core.confidence_label(result, data)
+    if label == "—":
         return "[dim]—[/]"
-    m = result["method"]
-    if m == "DCF":
-        cf = data.get("cashflow_df")
-        if cf is None:
-            return "[red]LOW[/]"
-        for label in ("Free Cash Flow", "Operating Cash Flow"):
-            if label in cf.index:
-                pos = sum(1 for v in cf.loc[label].dropna() if float(v) > 0)
-                if pos >= 4: return "[green]HIGH[/]"
-                if pos >= 2: return "[yellow]MED[/]"
-                return "[red]LOW[/]"
-        return "[red]LOW[/]"
-    if m == "Comps":
-        n = len(result.get("component_values", {}))
-        if n >= 4: return "[green]HIGH[/]"
-        if n >= 2: return "[yellow]MED[/]"
-        return "[red]LOW[/]"
-    if m == "Asset-Based":
-        return "[yellow]MED[/]" if data.get("balance_sheet_df") is not None else "[red]LOW[/]"
-    if m == "DDM":
-        divs = data.get("dividends")
-        if divs is not None and len(divs) >= 20: return "[green]HIGH[/]"
-        if divs is not None and len(divs) >= 8:  return "[yellow]MED[/]"
-        return "[red]LOW[/]"
-    if m == "Analyst":
-        c = data.get("analyst_count", 0)
-        if c >= 10: return "[green]HIGH[/]"
-        if c >= 4:  return "[yellow]MED[/]"
-        return "[red]LOW[/]"
-    return "[yellow]MED[/]"
+    return f"[{_CONF_COLOR.get(label, 'yellow')}]{label}[/]"
 
 
 def _bar(val: float | None, max_val: float, width: int = 16) -> str:
@@ -272,9 +251,11 @@ def print_report(
                 c   = "green" if trend > 0.005 else ("red" if trend < -0.005 else "yellow")
                 lines.append(f"  [dim]Gross margin:[/]  {gm:.1%}  [{c}]{sym} {trend:+.1%} trend[/]")
             if "piotroski" in metrics:
-                p = metrics["piotroski"]; s = p["score"]
-                c, label = ("green","strong") if s >= 7 else (("yellow","neutral") if s >= 5 else ("red","weak"))
-                lines.append(f"  [dim]Piotroski F-Score:[/]  [{c}]{s}/9 ({label})[/]")
+                p = metrics["piotroski"]
+                label = core.piotroski_label(p)
+                c = {"strong": "green", "neutral": "yellow"}.get(label, "red")
+                missing = f"  [dim]({p['missing']} signal(s) not computable)[/]" if p["missing"] else ""
+                lines.append(f"  [dim]Piotroski F-Score:[/]  [{c}]{p['score']}/{p['max']} ({label})[/]{missing}")
                 for sig, val in p["signals"].items():
                     lines.append(f"    [dim]{sig}:[/]  {val}")
             if "pct_institutional" in metrics:
@@ -287,33 +268,39 @@ def print_report(
                                     border_style="blue", padding=(0, 1)))
 
     # ── Summary ───────────────────────────────────────────────────────────────
-    valid = [r["value"] for r in results if r["value"] and r["value"] > 0]
-    if valid:
-        simple_avg = float(np.mean(valid))
-        w_avg      = weighted_avg(results, weights)
-        low, high  = simple_avg * (1 - FAIR_VALUE_BAND), simple_avg * (1 + FAIR_VALUE_BAND)
-
+    s = core.summarize(results, price=price, weights=weights)
+    if s["methods_used"]:
         stbl = Table(box=box.SIMPLE_HEAVY, show_header=False, padding=(0, 2))
         stbl.add_column("Label", style="bold")
         stbl.add_column("Value", style="cyan")
-        stbl.add_row("Methods used",                        str(len(valid)))
-        stbl.add_row("Simple average",                      f"${simple_avg:.2f}")
-        if w_avg is not None:
-            stbl.add_row("Weighted average (DCF↑ Asset↓)", f"${w_avg:.2f}")
-        stbl.add_row(f"Fair value range (±{FAIR_VALUE_BAND:.0%})", f"${low:.2f} – ${high:.2f}")
-        stbl.add_row("Current market price",                f"${price:.2f}")
+        stbl.add_row("Methods used",   str(s["methods_used"]))
+        stbl.add_row("Simple average", f"${s['simple_average']:.2f}  [dim](all methods, unweighted)[/]")
+        if s["weighted_average"] is not None:
+            stbl.add_row("Weighted average", f"${s['weighted_average']:.2f}  [dim](all methods)[/]")
+        if s["excluded"]:
+            dropped = ", ".join(f"{e['method']} (${e['value']:.2f})" for e in s["excluded"])
+            stbl.add_row("Excluded as outliers", f"[yellow]{dropped}[/]")
+        stbl.add_row("Fair value estimate", f"[bold]${s['center']:.2f}[/]  [dim](weighted, "
+                                            f"{', '.join(s['kept'])})[/]")
+        stbl.add_row(f"Fair value range (±{s['band_pct']:.0%})",
+                     f"${s['low']:.2f} – ${s['high']:.2f}")
+        stbl.add_row("Current market price", f"${price:.2f}")
         console.print()
         console.print(Panel(stbl, title="[bold]Summary[/]", border_style="green"))
 
-        if price < low:
+        low, high = s["low"], s["high"]
+        if s["verdict"] == "UNDERVALUED":
             margin  = (low / price - 1) * 100
             verdict = f"[bold green]UNDERVALUED[/] — stock trades {margin:.1f}% below the fair value floor (${low:.2f})"
-        elif price > high:
+        elif s["verdict"] == "OVERVALUED":
             premium = (price / high - 1) * 100
             verdict = f"[bold red]OVERVALUED[/] — stock trades {premium:.1f}% above the fair value ceiling (${high:.2f})"
         else:
             verdict = (f"[bold yellow]FAIRLY VALUED[/] — market price is within the estimated "
                        f"range (${low:.2f} – ${high:.2f})")
+        if s["band_pct"] > FAIR_VALUE_BAND + 1e-9:
+            verdict += (f"\n[dim]Band widened to ±{s['band_pct']:.0%} because the methods "
+                        "disagree — treat this verdict as weak.[/]")
         console.print(Panel(verdict, title="[bold]Verdict[/]", border_style="cyan"))
     else:
         console.print(Panel("[red]Not enough valid results to produce a fair value range.[/]",
@@ -351,14 +338,11 @@ def print_batch_comparison(batch: list[dict]) -> None:
                     return f"[{c}]${r['value']:.0f}[/]"
             return "[dim]—[/]"
 
-        vals = [r["value"] for r in res if r["value"] and r["value"] > 0]
-        avg  = float(np.mean(vals)) if vals else None
-        if avg and price:
-            low, high = avg * (1 - FAIR_VALUE_BAND), avg * (1 + FAIR_VALUE_BAND)
-            if   price < low:  verdict = "[green]UNDER[/]"
-            elif price > high: verdict = "[red]OVER[/]"
-            else:              verdict = "[yellow]FAIR[/]"
-            avg_str = f"${avg:.0f}"
+        s = core.summarize(res, price=price)
+        if s["center"] and price:
+            verdict = {"UNDERVALUED": "[green]UNDER[/]",
+                       "OVERVALUED":  "[red]OVER[/]"}.get(s["verdict"], "[yellow]FAIR[/]")
+            avg_str = f"${s['center']:.0f}"
         else:
             verdict, avg_str = "[dim]—[/]", "—"
 
@@ -452,6 +436,14 @@ def main() -> None:
     if not batch:
         console.print("[red]No valid results.[/]")
         sys.exit(1)
+
+    if args.log:
+        try:
+            target = append_export_csv(batch, rf, path=args.log_path, weights=weights)
+            if not (args.json or args.csv):     # keep piped JSON/CSV on stdout clean
+                console.print(f"[green]✔[/] Appended {len(batch)} row(s) to [bold]{target}[/]")
+        except Exception as exc:
+            Console(stderr=True).print(f"[red]Could not write log: {exc}[/]")
 
     if args.json:
         print(export_json(batch))
