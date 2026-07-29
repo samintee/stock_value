@@ -364,8 +364,12 @@ class ValuationApp(App):
         )
         quote_ccy, filing_ccy = data.get("currency"), data.get("financial_currency")
         if quote_ccy and filing_ccy and quote_ccy != filing_ccy:
-            header += (f"\n[bold red]⚠ Price in {quote_ccy}, financials in {filing_ccy} — "
-                       "not converted; values below are not comparable.[/]")
+            if data.get("fx_converted") and data.get("fx_rate"):
+                header += (f"\n[dim]Financials converted {filing_ccy} → {quote_ccy} "
+                           f"@ {data['fx_rate']:.4f}[/]")
+            else:
+                header += (f"\n[bold red]⚠ Price in {quote_ccy}, financials in {filing_ccy} — "
+                           "FX unavailable; values below are not comparable.[/]")
 
         max_val = max((r["value"] for r in results if r["value"] and r["value"] > 0), default=1.0)
         tbl = Table(box=box.ROUNDED, header_style="bold magenta", show_lines=False, expand=True)

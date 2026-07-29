@@ -75,11 +75,18 @@ def render_results(
 
     if data.get("currency") and data.get("financial_currency") \
             and data["currency"] != data["financial_currency"]:
-        st.error(
-            f"**Currency mismatch** — price is in {data['currency']} but financials are "
-            f"reported in {data['financial_currency']}. Values are not converted, so the "
-            "comparison below is off by the exchange rate."
-        )
+        if data.get("fx_converted") and data.get("fx_rate"):
+            st.info(
+                f"Financials converted from **{data['financial_currency']}** → "
+                f"**{data['currency']}** at {data['fx_rate']:.4f} "
+                f"{data['currency']}/{data['financial_currency']}."
+            )
+        else:
+            st.error(
+                f"**Currency mismatch** — price is in {data['currency']} but financials are "
+                f"reported in {data['financial_currency']}. FX rate unavailable, so values "
+                "were not converted and the comparison below is unreliable."
+            )
 
     # ── Results table ────────────────────────────────────────────────────────
     rows = []
@@ -307,12 +314,13 @@ show_sensitivity = st.sidebar.checkbox("Show DCF sensitivity table", value=True)
 show_quality = st.sidebar.checkbox("Show quality metrics", value=True)
 
 with st.sidebar.expander("Method weights (weighted average)"):
+    st.caption("Analyst defaults to 0 — street targets are shown but excluded from the fair-value center unless you raise this.")
     weights = {
         "DCF":         st.slider("DCF",          0.0, 1.0, core.DEFAULT_WEIGHTS["DCF"], 0.05),
         "Comps":       st.slider("Comps",        0.0, 1.0, core.DEFAULT_WEIGHTS["Comps"], 0.05),
         "Asset-Based": st.slider("Asset-Based",  0.0, 1.0, core.DEFAULT_WEIGHTS["Asset-Based"], 0.05),
         "DDM":         st.slider("DDM",          0.0, 1.0, core.DEFAULT_WEIGHTS["DDM"], 0.05),
-        "Analyst":     st.slider("Analyst",      0.0, 1.0, core.DEFAULT_WEIGHTS["Analyst"], 0.05),
+        "Analyst":     st.slider("Analyst",      0.0, 1.0, float(core.DEFAULT_WEIGHTS["Analyst"]), 0.05),
     }
 
 

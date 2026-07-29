@@ -43,14 +43,15 @@ python3 test_core.py                   # regression suite — no pytest, no netw
 dependency-free (plain asserts + a small runner) and driven entirely by synthetic data
 dicts, so it runs anywhere the tool does. Each test names the defect it pins down —
 **add a case when you change valuation behaviour**, especially in `summarize`,
-`_split_outliers`, `growth_path`, or `_piotroski`.
+`_split_outliers`, `growth_path`, or `_piotroski`. Cache tests isolate
+`core.CACHE_DIR` to a tempfile so they never touch `~/.stock_value_cache`.
+
+`test_tui.py` drives `tui.py` headlessly via Textual's `App.run_test()` pilot.
 
 There is no linter or type-checker configured. Beyond the suite, verify changes by running
 the CLI against a real ticker (e.g. `AAPL`) and a dividend payer (e.g. `KO`) to exercise
-DDM, plus `--no-cache` to confirm live-fetch paths still work. For `tui.py`, drive it
-headlessly with Textual's `App.run_test()` pilot (set `Input.value`, `await pilot.pause()`,
-then assert on `app.data` / `run_all_methods` output) — it can't be exercised interactively
-in CI, and a real TTY is needed only for a final visual check.
+DDM, plus `--no-cache` to confirm live-fetch paths still work — and an ADR (e.g. `SAP`)
+to exercise FX conversion.
 
 ## Architecture
 
@@ -65,8 +66,9 @@ Structure, top to bottom:
 - **Data fetching** — `get_financial_data(ticker)` returns one dict with every field every
   valuation method needs (price, shares, sector, EPS, debt/cash, the three financial
   statement DataFrames, dividends, analyst targets, ownership %). This dict shape is the
-  central contract in the codebase — `blank_manual_data()` (used by both the GUI's
-  manual-entry mode and `tui.py`) must mirror every key it defines.
+  central contract in the codebase — `blank_manual_data()` / `FinancialData` (used by
+  both the GUI's manual-entry mode and `tui.py`) must mirror every key `get_financial_data`
+  defines; `test_blank_manual_data_covers_financial_data_contract` enforces that.
 - **Five valuation methods** — `dcf_valuation`, `comps_valuation`, `asset_based_valuation`,
   `ddm_valuation`, `analyst_valuation`. Each takes the data dict (+ `rf` where needed) and
   returns `{"method", "value", "assumptions", "warnings", ...}`. A method sets `value = None`
@@ -131,10 +133,9 @@ restarting Streamlit is required for a fully clean slate.
   fall back to `Operating Cash Flow − Capital Expenditure` if that row is absent
   (`_extract_fcf`). Note it does *not* deduct stock-based compensation, so FCF is
   overstated for share-heavy payers.
-- **Currency is not converted anywhere.** `currency` (quote) and `financial_currency`
-  (reporting) frequently differ for ADRs and foreign issuers — SAP quotes USD, files EUR.
-  `_warn_currency_mismatch` flags it; all three front ends surface that warning. Any new
-  method that mixes an `info` field with a statement figure inherits this hazard.
+- **Currency:** when quote ≠ reporting currency, `_convert_financials_to_quote_currency`
+  multiplies statement DataFrames and filing scalars by Yahoo FX; `_warn_currency_mismatch`
+  only fires if conversion failed. Dividends / analyst targets stay in quote currency.
 - The DCF fades growth from the initial rate to `TERMINAL_GROWTH_RATE` across the horizon
   (`growth_path`) rather than holding it flat — don't "simplify" that back to a constant,
   it exists to stop the terminal value being computed off an unreachable final-year FCF.
@@ -154,7 +155,10 @@ restarting Streamlit is required for a fully clean slate.
   Liabilities Net Minority Interest" vs "Total Liabilities"); `_first`/`_col_at` take a list
   of label aliases and use the first match — extend these lists rather than hardcoding one
   label if you hit a `KeyError`-shaped bug.
-- `SECTOR_MEDIANS` and all rate constants (`MARKET_RISK_PREMIUM`, `TERMINAL_GROWTH_RATE`,
-  `COST_OF_DEBT`, `CORPORATE_TAX_RATE`, WACC floor of 6%, etc.) are hardcoded at the top of
-  `core.py` — see `USER_GUIDE.md` §20 for the full reference table before changing any of
-  them, since the user guide's numbers must stay in sync.
+- `SECTOR_MEDIANS` (vintage `SECTOR_MEDIANS_AS_OF`) and rate constants
+  (`MARKET_RISK_PREMIUM` / `$STOCK_VALUE_ERP`, `TERMINAL_GROWTH_RATE`,
+  `COST_OF_DEBT_FALLBACK`, `CORPORATE_TAX_RATE`, WACC floor of 6%, etc.) live at the
+  top of `core.py` — see `USER_GUIDE.md` §20 before changing them. Sector multiples
+  can also be refreshed via `$STOCK_VALUE_SECTOR_MEDIANS` without editing code.
+  Cost of debt is measured from interest÷debt when possible. Default Analyst weight
+  is 0 (shown, not averaged). Quote≠reporting currency triggers FX conversion.

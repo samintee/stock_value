@@ -1197,15 +1197,16 @@ Gathering the chapters: price $18.00, and five verdicts —
 Triangulation (as the tool computes it): the $4.25 asset floor sits 4.4× below the
 median of the pack — structurally inapplicable to a going-concern coffee chain —
 so it's **excluded**. The four survivors span $17.50–$21.86, a tight cluster;
-weighted (DCF 35 : Comps 25 : DDM 15 : Analyst 10, renormalized) they blend to a
-**fair value estimate of $19.95**, band at the ±15% floor → **range $16.96–$22.95**.
-Price $18.00 → **FAIRLY VALUED**.
+weighted (DCF 35 : Comps 25 : DDM 15 : Analyst **0**, renormalized over the
+non-zero weights) they blend to a **fair value estimate of $19.81**, band at the
+±15% floor → **range $16.84–$22.79**. Price $18.00 → **FAIRLY VALUED**.
 
 The reading a human should take away: four independent lenses, spanning theory-heavy
 (DCF) to market-survey (Analyst), all land within ±12% of each other. That
 *agreement* — rarer than you'd hope — is the actual finding. SteadyBrew is priced
 about right; the interesting decision is whether its 4% yield and steadiness suit
-your purposes, not whether the market has blundered.
+your purposes, not whether the market has blundered. (Analyst is shown but weighted
+0% by default — street opinion stays visible without pulling the center.)
 
 ### 9.2 Real case: Apple (AAPL)
 
@@ -1219,9 +1220,10 @@ The tool, July 2026, price **$333.02**:
 | DDM | $17.54 | −95% | ~0.3% yield: a token stream, dutifully discounted |
 | Analyst | $318.81 | −4% | 43 analysts, range $215–$400 |
 
-The filter excludes Asset-Based and DDM (both >2.5× from the pack); the survivors
-still span 4.6×, so the band hits its ±40% ceiling: estimate $144.93, range
-$87–$203, verdict **OVERVALUED — flagged weak**.
+The filter excludes Asset-Based and DDM (both >2.5× from the pack); with Analyst at
+its default weight of 0 the survivors that move the center are DCF and Comps, still
+spanning ~2.6×, so the band hits its ±40% ceiling: estimate **$115.96**, range
+~$70–$162, verdict **OVERVALUED — flagged weak**.
 
 This case rewards slow reading, because every number is *individually defensible*:
 
@@ -1258,8 +1260,9 @@ The tool, July 2026, price **$82.25**:
 | DDM | $88 | Six decades of raises: the model's home turf |
 | Analyst | $88 | Street agrees with the dividend lens |
 
-Filter excludes DCF and Asset-Based; estimate $61.85, band ±30%, range $43–$80 →
-**OVERVALUED (2.3% above the ceiling — i.e., borderline)**.
+Filter excludes DCF and Asset-Based; with Analyst weight 0 the center is the
+weighted Comps+DDM blend ≈ **$55.50**, band ±30%, range ~$39–$72 →
+**OVERVALUED**.
 
 Two teachable moments. First, **the DCF's collapse is an input wound, not a model
 wound**: a recent FCF dip (acquisitions, currency, timing) dragged the *measured*

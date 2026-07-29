@@ -10,6 +10,7 @@ Every test names the defect it pins down. If you are adding a valuation change,
 add the case that would have caught the bug you are fixing.
 """
 
+import json
 import math
 import sys
 import tempfile
@@ -53,11 +54,25 @@ def results_from(values: dict) -> list[dict]:
 #  CACHE  — pandas 3 removed to_numeric(errors="ignore"), which killed every read
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _with_temp_cache():
+    """Context manager: point core.CACHE_DIR at a fresh temp directory."""
+    class _Ctx:
+        def __enter__(self):
+            self._td = tempfile.TemporaryDirectory()
+            self._old = core.CACHE_DIR
+            core.CACHE_DIR = Path(self._td.name)
+            return core.CACHE_DIR
+        def __exit__(self, *exc):
+            core.CACHE_DIR = self._old
+            self._td.cleanup()
+    return _Ctx()
+
+
 def test_cache_roundtrip_preserves_dataframes():
     d = tech_company()
     d["ticker"] = "ZZTESTCACHE"
-    core.save_to_cache("ZZTESTCACHE", d)
-    try:
+    with _with_temp_cache():
+        core.save_to_cache("ZZTESTCACHE", d)
         back = core.load_from_cache("ZZTESTCACHE")
         assert back is not None, "cache round-trip returned None — cache is unreadable"
         cf = back["cashflow_df"]
@@ -65,34 +80,26 @@ def test_cache_roundtrip_preserves_dataframes():
         assert cf.loc["Free Cash Flow"].max() == 1.00e11
         # Numeric dtypes matter: valuation math on object columns silently misbehaves.
         assert all(str(t).startswith("float") for t in cf.dtypes), cf.dtypes
-    finally:
-        for p in core.CACHE_DIR.glob("ZZTESTCACHE_*.json"):
-            p.unlink()
 
 
 def test_unreadable_cache_warns_and_self_heals():
-    p = core._cache_path("ZZTESTBAD")
-    p.write_text("{ this is not valid json")
-    try:
+    with _with_temp_cache() as cache_dir:
+        p = core._cache_path("ZZTESTBAD")
+        p.write_text("{ this is not valid json")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             assert core.load_from_cache("ZZTESTBAD") is None
         assert caught, "a corrupt cache file must warn, not fail silently"
         assert not p.exists(), "corrupt cache file should be removed so it self-heals"
-    finally:
-        p.unlink(missing_ok=True)
+        assert cache_dir.exists()
 
 
 def test_save_prunes_other_dates():
-    stale = core.CACHE_DIR / "ZZTESTPRUNE_2001-01-01.json"
-    core.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    stale.write_text("{}")
-    try:
+    with _with_temp_cache():
+        stale = core.CACHE_DIR / "ZZTESTPRUNE_2001-01-01.json"
+        stale.write_text("{}")
         core.save_to_cache("ZZTESTPRUNE", core.blank_manual_data())
         assert not stale.exists(), "stale cache entries should be pruned, not accumulate"
-    finally:
-        for p in core.CACHE_DIR.glob("ZZTESTPRUNE_*.json"):
-            p.unlink()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -101,7 +108,7 @@ def test_save_prunes_other_dates():
 
 def test_currency_mismatch_warns():
     d = core.blank_manual_data()
-    d.update(currency="USD", financial_currency="EUR")
+    d.update(currency="USD", financial_currency="EUR", fx_converted=False)
     core._warn_currency_mismatch(d)
     assert any("USD" in w and "EUR" in w for w in d["warnings"]), d["warnings"]
 
@@ -113,12 +120,99 @@ def test_matching_currency_is_silent():
     assert d["warnings"] == []
 
 
-def test_blank_manual_data_mirrors_currency_keys():
-    # blank_manual_data() must define every key get_financial_data() sets, or the
-    # manual-entry and TUI paths raise KeyError on fields the fetch path provides.
+def test_fx_conversion_scales_financials():
+    d = core.blank_manual_data()
+    d.update(
+        currency="USD", financial_currency="EUR",
+        revenue=100.0, ebitda=40.0, total_debt=50.0, cash=10.0,
+        eps=2.0, bvps=5.0,
+        cashflow_df=cashflow([100.0, 90.0]),
+    )
+    real_fetch = core.fetch_fx_rate
+    core.fetch_fx_rate = lambda f, t: 1.10  # type: ignore
+    try:
+        core._convert_financials_to_quote_currency(d)
+    finally:
+        core.fetch_fx_rate = real_fetch
+    assert d["fx_converted"] is True
+    assert abs(d["fx_rate"] - 1.10) < 1e-9
+    assert abs(d["revenue"] - 110.0) < 1e-9
+    assert abs(d["cashflow_df"].loc["Free Cash Flow"].iloc[0] - 110.0) < 1e-9
+    assert not any("NOT comparable" in w for w in d["warnings"])
+    core._warn_currency_mismatch(d)
+    assert not any("NOT comparable" in w for w in d["warnings"])
+
+
+def test_fx_conversion_failure_still_warns():
+    d = core.blank_manual_data()
+    d.update(currency="USD", financial_currency="EUR", revenue=100.0)
+    real_fetch = core.fetch_fx_rate
+    core.fetch_fx_rate = lambda f, t: None  # type: ignore
+    try:
+        core._convert_financials_to_quote_currency(d)
+    finally:
+        core.fetch_fx_rate = real_fetch
+    assert d["fx_converted"] is False
+    assert d["revenue"] == 100.0
+    core._warn_currency_mismatch(d)
+    assert any("NOT comparable" in w or "Could not fetch" in w for w in d["warnings"])
+
+
+def test_blank_manual_data_covers_financial_data_contract():
+    # blank_manual_data() must define every key on FinancialData / that
+    # get_financial_data() sets, or the manual-entry and TUI paths raise KeyError.
     blank = core.blank_manual_data()
-    for key in ("currency", "financial_currency"):
+    for key in core.FinancialData.__annotations__:
         assert key in blank, f"blank_manual_data() is missing {key}"
+
+
+def test_cost_of_debt_from_interest_expense():
+    d = core.blank_manual_data()
+    d["total_debt"] = 200.0
+    # yfinance orientation: index = line items, columns = period dates
+    d["income_stmt_df"] = pd.DataFrame(
+        {pd.Timestamp("2024-12-31"): [10.0]},
+        index=["Interest Expense"],
+    )
+    kd, src = core.estimate_cost_of_debt(d)
+    assert src == "interest/debt"
+    assert abs(kd - 0.05) < 1e-9
+
+
+def test_cost_of_debt_falls_back_without_interest():
+    d = core.blank_manual_data()
+    d["total_debt"] = 200.0
+    kd, src = core.estimate_cost_of_debt(d)
+    assert kd == core.COST_OF_DEBT_FALLBACK
+    assert "fallback" in src
+
+
+def test_sector_medians_file_override():
+    payload = {
+        "as_of": "2026-07",
+        "sectors": {"Technology": {"pe": 99.0}},
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(payload, f)
+        path = f.name
+    try:
+        medians, src = core.load_sector_medians(path)
+        assert medians["Technology"]["pe"] == 99.0
+        assert medians["Technology"]["fpe"] == 24.0  # inherited from builtin
+        assert "2026-07" in src
+        assert medians["default"]["pe"] == core._BUILTIN_SECTOR_MEDIANS["default"]["pe"]
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def test_analyst_default_weight_excluded_from_center():
+    assert core.DEFAULT_WEIGHTS["Analyst"] == 0.0
+    # Three survivors within the outlier band; Analyst must not pull the center.
+    res = results_from({"DCF": 80.0, "Comps": 120.0, "Analyst": 100.0})
+    s = core.summarize(res, price=100.0)
+    assert "Analyst" in s["kept"]
+    expected = (0.35 * 80.0 + 0.25 * 120.0) / 0.60
+    assert abs(s["center"] - expected) < 1e-6, s
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -132,6 +226,7 @@ def test_inapplicable_methods_excluded_from_estimate():
     assert set(s["kept"]) == {"DCF", "Comps", "Analyst"}
     assert {e["method"] for e in s["excluded"]} == {"Asset-Based", "DDM"}
     # The whole point: $4.50 book value must not flip an otherwise fair price.
+    # With Analyst weight 0, center is weighted DCF+Comps only → still fairly valued.
     assert s["verdict"] == "FAIRLY VALUED", s
 
 

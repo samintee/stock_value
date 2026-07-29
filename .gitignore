@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.env
+
+# Tool / IDE
+.claude/settings.local.json
+.idea/
+.vscode/
+*.swp
+
+# App outputs
+valuations_log.csv
+*.csv.bak
+
+# OS
+.DS_Store
+Thumbs.db

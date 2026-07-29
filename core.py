@@ -13,6 +13,7 @@ import time
 import warnings
 from datetime import date, datetime
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -29,7 +30,11 @@ with warnings.catch_warnings():
 CACHE_DIR = Path.home() / ".stock_value_cache"
 CACHE_TTL = 86_400  # 24 hours
 
-SECTOR_MEDIANS: dict[str, dict[str, float]] = {
+# Built-in sector median multiples. SECTOR_MEDIANS_AS_OF is the vintage of this
+# table; override at runtime via $STOCK_VALUE_SECTOR_MEDIANS (JSON path) — see
+# load_sector_medians(). Keys per sector: pe, fpe, ev_ebitda, ps, pb.
+SECTOR_MEDIANS_AS_OF = "2025-01"
+_BUILTIN_SECTOR_MEDIANS: dict[str, dict[str, float]] = {
     "Technology":             {"pe": 28.0, "fpe": 24.0, "ev_ebitda": 18.0, "ps": 5.5,  "pb": 5.0},
     "Healthcare":             {"pe": 22.0, "fpe": 19.0, "ev_ebitda": 15.0, "ps": 3.5,  "pb": 3.5},
     "Financial Services":     {"pe": 14.0, "fpe": 12.0, "ev_ebitda": 12.0, "ps": 2.5,  "pb": 1.5},
@@ -44,14 +49,34 @@ SECTOR_MEDIANS: dict[str, dict[str, float]] = {
     "default":                {"pe": 18.0, "fpe": 15.0, "ev_ebitda": 12.0, "ps": 2.0,  "pb": 2.5},
 }
 
-# Default method weights (renormalised across whichever methods produce valid results)
-DEFAULT_WEIGHTS = {"DCF": 0.35, "Comps": 0.25, "Asset-Based": 0.15, "DDM": 0.15, "Analyst": 0.10}
+# Default method weights (renormalised across whichever methods produce valid results).
+# Analyst defaults to 0: consensus targets are street opinion, not an independent
+# model — still computed and shown, but excluded from the fair-value center unless
+# the user raises the weight (--weights / GUI slider).
+DEFAULT_WEIGHTS = {"DCF": 0.35, "Comps": 0.25, "Asset-Based": 0.15, "DDM": 0.15, "Analyst": 0.0}
 
-MARKET_RISK_PREMIUM  = 0.05
+# Equity risk premium. Override with $STOCK_VALUE_ERP (e.g. "0.0423" for Damodaran).
+_DEFAULT_ERP = 0.05
+def _erp_from_env() -> float:
+    raw = os.environ.get("STOCK_VALUE_ERP")
+    if not raw:
+        return _DEFAULT_ERP
+    try:
+        v = float(raw)
+        return v if v > 0 else _DEFAULT_ERP
+    except ValueError:
+        return _DEFAULT_ERP
+
+MARKET_RISK_PREMIUM  = _erp_from_env()
 TERMINAL_GROWTH_RATE = 0.025
-COST_OF_DEBT         = 0.05
+# Fallback when interest expense ÷ debt cannot be computed from the statements.
+COST_OF_DEBT_FALLBACK = 0.05
+COST_OF_DEBT         = COST_OF_DEBT_FALLBACK  # alias kept for USER_GUIDE / importers
 CORPORATE_TAX_RATE   = 0.21
 DCF_YEARS            = 10
+# Bound measured kd so a one-off refinancing year cannot nuke WACC.
+COST_OF_DEBT_MIN     = 0.01
+COST_OF_DEBT_MAX     = 0.20
 
 # Fair-value band. FAIR_VALUE_BAND is the *minimum* half-width; when the surviving
 # methods disagree the band widens toward FAIR_VALUE_BAND_MAX in proportion to that
@@ -75,6 +100,98 @@ TERMINAL_SHARE_WARN = 0.75
 RF_FALLBACK   = 0.045
 BETA_FALLBACK = 1.0
 CAGR_FALLBACK = 0.05
+
+
+def load_sector_medians(
+    path: str | Path | None = None,
+) -> tuple[dict[str, dict[str, float]], str]:
+    """Return (sector→multiples, source label).
+
+    Loads from ``path``, or ``$STOCK_VALUE_SECTOR_MEDIANS``, else the built-in
+    table. JSON shape: ``{"as_of": "YYYY-MM", "sectors": {"Technology": {"pe": …}, …}}``
+    or a bare ``{"Technology": {"pe": …}, …}`` object. Unknown sectors are merged
+    over the builtins so a partial refresh still has a ``default`` entry.
+    """
+    p = Path(path) if path else None
+    if p is None:
+        env = os.environ.get("STOCK_VALUE_SECTOR_MEDIANS")
+        if env:
+            p = Path(env)
+    merged = {k: dict(v) for k, v in _BUILTIN_SECTOR_MEDIANS.items()}
+    if p is None or not p.is_file():
+        return merged, f"builtin ({SECTOR_MEDIANS_AS_OF})"
+    try:
+        raw = json.loads(p.read_text())
+    except Exception as exc:
+        warnings.warn(f"Could not read sector medians from {p}: {exc}", RuntimeWarning)
+        return merged, f"builtin ({SECTOR_MEDIANS_AS_OF})"
+    as_of = raw.get("as_of") if isinstance(raw, dict) else None
+    sectors = raw.get("sectors") if isinstance(raw, dict) and "sectors" in raw else raw
+    if not isinstance(sectors, dict):
+        warnings.warn(f"Sector medians file {p} has unexpected shape", RuntimeWarning)
+        return merged, f"builtin ({SECTOR_MEDIANS_AS_OF})"
+    for name, mults in sectors.items():
+        if isinstance(mults, dict):
+            base = merged.get(name, dict(merged["default"]))
+            for k in ("pe", "fpe", "ev_ebitda", "ps", "pb"):
+                if k in mults and mults[k] is not None:
+                    try:
+                        base[k] = float(mults[k])
+                    except (TypeError, ValueError):
+                        pass
+            merged[name] = base
+    label = f"file:{p.name}" + (f" ({as_of})" if as_of else "")
+    return merged, label
+
+
+SECTOR_MEDIANS, SECTOR_MEDIANS_SOURCE = load_sector_medians()
+
+
+class FinancialData(TypedDict):
+    """Central data-dict contract shared by fetch, manual entry, and all methods."""
+    ticker: str
+    name: str
+    sector: str
+    currency: str | None
+    financial_currency: str | None
+    price: float | None
+    shares: float | None
+    mktcap: float | None
+    beta: float
+    eps: float | None
+    feps: float | None
+    revenue: float | None
+    ebitda: float | None
+    bvps: float | None
+    tangible_bvps: float | None
+    pe: float | None
+    ev_ebitda: float | None
+    ps: float | None
+    pb: float | None
+    ev: float | None
+    current_ratio: float | None
+    total_debt: float
+    cash: float
+    div_rate: float
+    manual_div_growth: float | None
+    manual_fcf: float | None
+    custom_medians: dict[str, float] | None
+    analyst_mean: float | None
+    analyst_high: float | None
+    analyst_low: float | None
+    analyst_count: int
+    analyst_rating: float | None
+    pct_institutional: float | None
+    pct_insider: float | None
+    cashflow_df: object | None
+    income_stmt_df: object | None
+    balance_sheet_df: object | None
+    dividends: object | None
+    warnings: list[str]
+    fx_rate: NotRequired[float | None]
+    fx_converted: NotRequired[bool]
+    cost_of_debt: NotRequired[float | None]
+    cost_of_debt_source: NotRequired[str | None]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -295,21 +412,133 @@ def _first(df: pd.DataFrame, labels: list[str]) -> float | None:
 
 def _warn_currency_mismatch(data: dict) -> None:
     """Append a warning when the share price and the financial statements are
-    denominated in different currencies.
+    denominated in different currencies *and* FX conversion did not run.
 
-    Nothing downstream converts between currencies, so a mismatch means the
-    per-share values from DCF, Comps (P/S, EV/EBITDA) and Asset-Based come out in
-    the reporting currency while the price they are compared against is in the
-    quote currency. The verdict is then wrong by the exchange rate.
+    Prefer ``_convert_financials_to_quote_currency`` — this is the fallback path
+    when no FX rate is available.
     """
     quote, filing = data.get("currency"), data.get("financial_currency")
-    if quote and filing and quote != filing:
+    if quote and filing and quote != filing and not data.get("fx_converted"):
         data["warnings"].append(
             f"Price is quoted in {quote} but financials are reported in {filing}. "
-            f"DCF, Comps (P/S, EV/EBITDA) and Asset-Based values are in {filing} and are "
-            f"NOT converted — comparing them to the {quote} price is off by the exchange "
-            "rate. Treat this valuation as unreliable."
+            f"Could not fetch an FX rate — DCF, Comps (P/S, EV/EBITDA) and Asset-Based "
+            f"values remain in {filing} and are NOT comparable to the {quote} price. "
+            "Treat this valuation as unreliable."
         )
+
+
+def fetch_fx_rate(from_ccy: str, to_ccy: str) -> float | None:
+    """Units of ``to_ccy`` per 1 unit of ``from_ccy`` (Yahoo ``FROMTO=X`` convention)."""
+    if not from_ccy or not to_ccy:
+        return None
+    a, b = from_ccy.upper(), to_ccy.upper()
+    if a == b:
+        return 1.0
+
+    def _spot(pair: str) -> float | None:
+        try:
+            info = _ticker(pair).info
+            rate = info.get("regularMarketPrice") or info.get("previousClose")
+            if rate and float(rate) > 0:
+                return float(rate)
+        except Exception:
+            return None
+        return None
+
+    direct = _spot(f"{a}{b}=X")
+    if direct:
+        return direct
+    inverse = _spot(f"{b}{a}=X")
+    if inverse:
+        return 1.0 / inverse
+    return None
+
+
+# Scalar fields that come from filings / info in reporting currency and feed
+# per-share valuation math. Price, mktcap, analyst targets, and ratio multiples
+# stay in quote currency. Dividends/div_rate are left alone — for ADRs Yahoo
+# usually already quotes them in the trading currency.
+_FX_SCALAR_KEYS = (
+    "revenue", "ebitda", "total_debt", "cash", "eps", "feps", "bvps", "tangible_bvps",
+)
+
+
+def _scale_df(df: pd.DataFrame | None, rate: float) -> pd.DataFrame | None:
+    if df is None or rate == 1.0:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        out[col] = pd.to_numeric(out[col], errors="coerce") * rate
+    return out
+
+
+def _convert_financials_to_quote_currency(data: dict) -> None:
+    """Multiply reporting-currency figures by FX so they match ``currency`` (quote).
+
+    Mutates ``data`` in place. Sets ``fx_rate`` / ``fx_converted``. On failure,
+    leaves figures untouched and lets ``_warn_currency_mismatch`` flag it.
+    """
+    quote, filing = data.get("currency"), data.get("financial_currency")
+    data.setdefault("fx_rate", None)
+    data.setdefault("fx_converted", False)
+    if not quote or not filing or quote == filing:
+        data["fx_converted"] = True  # nothing to do — currencies already align
+        data["fx_rate"] = 1.0
+        return
+
+    rate = fetch_fx_rate(filing, quote)
+    if rate is None or rate <= 0:
+        return
+
+    for key in _FX_SCALAR_KEYS:
+        v = data.get(key)
+        if v is not None:
+            try:
+                data[key] = float(v) * rate
+            except (TypeError, ValueError):
+                pass
+
+    data["cashflow_df"] = _scale_df(data.get("cashflow_df"), rate)
+    data["income_stmt_df"] = _scale_df(data.get("income_stmt_df"), rate)
+    data["balance_sheet_df"] = _scale_df(data.get("balance_sheet_df"), rate)
+
+    data["fx_rate"] = rate
+    data["fx_converted"] = True
+    data["warnings"].append(
+        f"Converted financials from {filing} → {quote} at {rate:.4f} {quote}/{filing} "
+        f"(Yahoo {filing}{quote}=X). Price, market cap, dividends and analyst targets "
+        "were left in quote currency."
+    )
+
+
+def estimate_cost_of_debt(data: dict) -> tuple[float, str]:
+    """Pre-tax cost of debt: interest expense ÷ total debt when both are available.
+
+    Falls back to ``COST_OF_DEBT_FALLBACK`` (5%) when the statements don't support
+    a measurement. Result is clipped to ``[COST_OF_DEBT_MIN, COST_OF_DEBT_MAX]``.
+    """
+    debt = data.get("total_debt") or 0.0
+    if debt <= 0:
+        return COST_OF_DEBT_FALLBACK, "fallback (no debt)"
+
+    interest = None
+    inc = data.get("income_stmt_df")
+    if inc is not None:
+        interest = _first(inc, [
+            "Interest Expense",
+            "Interest Expense Non Operating",
+            "Interest Expense Net",
+            "Net Interest Income",
+        ])
+        # Net Interest Income is typically negative for borrowers; take abs.
+        if interest is not None:
+            interest = abs(float(interest))
+
+    if interest is None or interest <= 0:
+        return COST_OF_DEBT_FALLBACK, "fallback (no interest expense)"
+
+    kd = float(np.clip(interest / debt, COST_OF_DEBT_MIN, COST_OF_DEBT_MAX))
+    return kd, "interest/debt"
 
 
 def get_financial_data(ticker: str) -> dict:
@@ -351,13 +580,13 @@ def get_financial_data(ticker: str) -> dict:
     data["pct_institutional"] = info.get("heldPercentInstitutions")
     data["pct_insider"]       = info.get("heldPercentInsiders")
 
-    # Quote currency and reporting currency are frequently different for ADRs and
-    # foreign issuers (e.g. SAP quotes in USD but files in EUR). Everything below
-    # mixes the two — a EUR revenue divided by a share count produces a EUR figure
-    # that then gets compared against a USD price — so flag it rather than pretend.
+    # Quote currency and reporting currency frequently differ for ADRs / foreign
+    # issuers (e.g. SAP quotes USD, files EUR). Convert statement + filing scalars
+    # into quote currency after the statements are loaded; warn if FX is missing.
     data["currency"]           = info.get("currency")
     data["financial_currency"] = info.get("financialCurrency")
-    _warn_currency_mismatch(data)
+    data["fx_rate"]            = None
+    data["fx_converted"]       = False
 
     try:
         cf = t.cashflow
@@ -389,6 +618,13 @@ def get_financial_data(ticker: str) -> dict:
     except Exception:
         data["dividends"] = None
 
+    _convert_financials_to_quote_currency(data)
+    _warn_currency_mismatch(data)
+
+    kd, kd_src = estimate_cost_of_debt(data)
+    data["cost_of_debt"] = kd
+    data["cost_of_debt_source"] = kd_src
+
     return data
 
 
@@ -415,6 +651,12 @@ def blank_manual_data() -> dict:
         "ebitda": None,
         "bvps": None,
         "tangible_bvps": None,
+        "pe": None,
+        "ev_ebitda": None,
+        "ps": None,
+        "pb": None,
+        "ev": None,
+        "current_ratio": None,
         "total_debt": 0.0,
         "cash": 0.0,
         "div_rate": 0.0,
@@ -433,6 +675,10 @@ def blank_manual_data() -> dict:
         "balance_sheet_df": None,
         "dividends": None,
         "warnings": [],
+        "fx_rate": None,
+        "fx_converted": False,
+        "cost_of_debt": None,
+        "cost_of_debt_source": None,
     }
 
 
@@ -478,7 +724,13 @@ def calc_wacc(data: dict, rf: float) -> float:
     total = mcap + debt
     if total <= 0 or debt <= 0:
         return max(ke, 0.06)
-    kd_after_tax = COST_OF_DEBT * (1 - CORPORATE_TAX_RATE)
+    if data.get("cost_of_debt") is not None:
+        kd = float(data["cost_of_debt"])
+    else:
+        kd, src = estimate_cost_of_debt(data)
+        data["cost_of_debt"] = kd
+        data["cost_of_debt_source"] = src
+    kd_after_tax = kd * (1 - CORPORATE_TAX_RATE)
     return float(max((mcap / total) * ke + (debt / total) * kd_after_tax, 0.06))
 
 
@@ -635,6 +887,8 @@ def dcf_valuation(
         "Growth path":           f"{path[0]:.1%} yr1 → {path[-1]:.1%} yr{years} (linear fade)",
         "WACC":                  f"{disc:.2%}" + (" [override]" if override_wacc is not None else ""),
         "Cost of equity (CAPM)": f"{cost_eq:.2%}",
+        "Cost of debt (pre-tax)": f"{(data.get('cost_of_debt') if data.get('cost_of_debt') is not None else COST_OF_DEBT_FALLBACK):.2%}"
+                                 + (f" [{data['cost_of_debt_source']}]" if data.get("cost_of_debt_source") else ""),
         "Risk-free rate":        f"{rf:.2%}",
         "Beta":                  f"{data['beta']:.2f}",
         "Terminal growth":       f"{TERMINAL_GROWTH_RATE:.1%}",
@@ -749,7 +1003,8 @@ def comps_valuation(data: dict) -> dict:
     result["_custom_medians"] = data.get("custom_medians") is not None
     result["assumptions"] = {
         "Sector": sector,
-        "Source": "Custom multiples" if data.get("custom_medians") else "Hardcoded sector median multiples",
+        "Source": "Custom multiples" if data.get("custom_medians")
+                  else f"Sector medians · {SECTOR_MEDIANS_SOURCE}",
         "Combination": "median across "
                        + ", ".join(bucket_vals) + " (trailing/forward P/E averaged first)",
         **{f"Median {k}": f"{v:.1f}×" for k, v in medians.items()},

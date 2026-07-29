@@ -977,6 +977,8 @@ Price targets are fetched from `targetMeanPrice`, `targetHighPrice`, `targetLowP
 
 Analyst targets reflect consensus market opinion rather than an independent fundamental calculation. They can be biased upward (analysts covering a stock often have investment-banking relationships with the company), and they tend to lag price moves — targets are typically updated quarterly. Use this method as a reference point for what the market community expects, not as an independent valuation.
 
+**Default weight is 0%.** The method is still computed and shown in every front end, but it does not move the fair-value estimate unless you raise its weight (`--weights` / GUI slider). That keeps the center on model-based methods while still surfacing street opinion beside them.
+
 ---
 
 ## 13. DCF Sensitivity Table
@@ -1098,9 +1100,11 @@ discard more than half of them.
 ### Step 2 — The survivors are combined using your weights
 
 The surviving methods are combined into a **weighted average** (default: DCF 35%,
-Comps 25%, Asset-Based 15%, DDM 15%, Analyst 10%; weights are renormalised across
-whichever methods survived). Override with `--weights` (CLI) or the sidebar sliders
-(GUI) to reflect your own view of which methods suit this company.
+Comps 25%, Asset-Based 15%, DDM 15%, Analyst **0%**; weights are renormalised across
+whichever methods survived *and* have non-zero weight). Analyst consensus is still
+computed and shown — it just does not move the fair-value center unless you raise its
+weight with `--weights` (CLI) or the sidebar sliders (GUI). That default exists because
+analyst targets are street opinion, not an independent model (see [§12](#12-method-5--analyst-consensus)).
 
 This figure is labelled **"Fair value estimate"** and it is what the verdict is measured
 against. Changing the weights now changes the verdict — in earlier versions it didn't,
@@ -1291,11 +1295,12 @@ The balance sheet did not include a separate intangibles/goodwill figure. The As
 **"Cash flow statement / Balance sheet is empty."**
 Yahoo Finance returned no data. Can happen for very small companies, recently listed companies, ETFs, or during API outages. Try again or use `--no-cache`.
 
-**"Price is quoted in USD but financials are reported in EUR…"**
-The company quotes its shares in one currency and files its accounts in another — normal
-for ADRs and most non-US issuers. Nothing is converted, so the per-share values are in the
-reporting currency while the price is in the quote currency. The verdict is off by the
-exchange rate; see [§19](#19-limitations-and-how-to-interpret-results).
+**"Price is quoted in USD but financials are reported in EUR…" / "Converted financials…"**
+ADRs and most non-US issuers quote in one currency and file in another. The tool tries
+to fetch Yahoo FX (`EURUSD=X` etc.) and convert statement figures into the quote
+currency. A *Converted financials…* info line means that succeeded. A *Could not fetch
+an FX rate* warning means conversion failed — treat the verdict as unreliable. See
+[§19](#19-limitations-and-how-to-interpret-results).
 
 **"Not enough FCF history to measure a growth rate — assumed 5%."**
 The cash flow statement had fewer than two usable years, so the DCF growth rate is a
@@ -1325,19 +1330,15 @@ Every model output is only as good as its inputs and assumptions. Treat results 
 
 Three US-specific assumptions are baked in and are *not* adjusted per company: the
 risk-free rate (10-year US Treasury), the corporate tax rate (21%, used for the debt tax
-shield and ROIC), and the sector median multiples (US market levels).
+shield and ROIC), and the sector median multiples (US market levels — refreshable via
+`$STOCK_VALUE_SECTOR_MEDIANS`).
 
-More seriously, **many companies quote their share price in one currency and report
-financials in another** — SAP trades in USD but files in EUR; the same is true of most
-ADRs. Nothing in this tool converts between currencies, so for those companies the DCF,
-Comps (P/S, EV/EBITDA) and Asset-Based estimates come out in the *reporting* currency
-while the price they're compared against is in the *quote* currency. The result is wrong
-by the exchange rate.
-
-The tool detects this and warns prominently in all three interfaces. **If you see that
-warning, do not trust the verdict.** For non-US companies generally, prefer the ratio-
-based reading (is Comps above or below price?) over the absolute numbers, and sanity-check
-against a source that handles currency properly.
+**Currency mismatch (ADRs / foreign issuers):** when quote currency ≠ reporting currency,
+the fetch path converts statement DataFrames and filing scalars (revenue, EBITDA, debt,
+cash, EPS, book value) into the quote currency using Yahoo FX. Dividends and analyst
+targets stay in quote currency. If FX cannot be fetched, a prominent warning is raised
+and **the verdict should not be trusted**. Converted runs emit an informational note
+instead of that warning.
 
 ### Different methods suit different companies
 
@@ -1381,9 +1382,10 @@ These constants are at the top of `core.py` (imported by all three front ends �
 
 | Constant | Value | Description |
 |---|---|---|
-| `MARKET_RISK_PREMIUM` | 5.0% | Expected excess return of equities over risk-free bonds (Damodaran US estimate) |
+| `MARKET_RISK_PREMIUM` | 5.0% (override via `$STOCK_VALUE_ERP`) | Expected excess return of equities over risk-free bonds |
 | `TERMINAL_GROWTH_RATE` | 2.5% | Perpetual FCF growth rate after the DCF projection horizon |
-| `COST_OF_DEBT` | 5.0% | Pre-tax cost of debt used in WACC (flat estimate) |
+| `COST_OF_DEBT_FALLBACK` | 5.0% | Pre-tax cost of debt when interest÷debt cannot be measured |
+| `COST_OF_DEBT_MIN` / `MAX` | 1% / 20% | Clip bounds on measured cost of debt |
 | `CORPORATE_TAX_RATE` | 21.0% | US statutory corporate tax rate for debt tax shield |
 | `DCF_YEARS` | 10 | Default projection years in DCF (override with `--years`) |
 | `FAIR_VALUE_BAND` | ±15% | **Minimum** half-width of the fair value range ([§15](#15-the-summary-and-verdict)) |
@@ -1400,13 +1402,28 @@ These constants are at the top of `core.py` (imported by all three front ends �
 | `safe_cagr` dividend cap | 15% | Maximum dividend growth rate in DDM |
 | `safe_cagr` floor | −20% | Minimum growth rate in either context |
 | WACC floor | 6% | Minimum WACC to prevent inflated valuations |
-| Default weights | DCF 35%, Comps 25%, Asset-Based 15%, DDM 15%, Analyst 10% | Used for the fair value estimate (override with `--weights`) |
+| `SECTOR_MEDIANS_AS_OF` | 2025-01 | Vintage stamp on the built-in sector multiple table |
+| Default weights | DCF 35%, Comps 25%, Asset-Based 15%, DDM 15%, Analyst **0%** | Fair-value estimate; raise Analyst via `--weights` to include street targets |
 
 > **On `MARKET_RISK_PREMIUM`:** 5.0% is a round-number stand-in. Damodaran's current
 > implied US equity risk premium (January 2026) is **4.23%**, and he republishes it
-> annually at [pages.stern.nyu.edu/~adamodar](https://pages.stern.nyu.edu/~adamodar/New_Home_Page/data.html).
-> Lowering this constant raises every DCF and DDM value; it is the single most
-> consequential number in this table.
+> monthly at [pages.stern.nyu.edu/~adamodar](https://pages.stern.nyu.edu/~adamodar/New_Home_Page/data.html).
+> Override without editing code: `export STOCK_VALUE_ERP=0.0423`. Lowering this
+> raises every DCF and DDM value; it is the single most consequential number in this table.
+>
+> **On cost of debt:** WACC prefers `interest expense ÷ total debt` from the income
+> statement when both are available (clipped to 1–20%). Only if that fails does the tool
+> fall back to 5%.
+>
+> **On sector medians:** refresh without editing `core.py` by pointing
+> `$STOCK_VALUE_SECTOR_MEDIANS` at a JSON file:
+> ```json
+> {"as_of": "2026-07", "sectors": {"Technology": {"pe": 30, "fpe": 26, "ev_ebitda": 19, "ps": 6, "pb": 5.5}}}
+> ```
+> Partial files merge over the builtins. Missing keys keep the built-in value.
+>
+> **On currency:** when quote ≠ reporting currency, statement figures are converted via
+> Yahoo FX before valuation. See [§19](#19-limitations-and-how-to-interpret-results).
 
 ---
 
